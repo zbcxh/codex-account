@@ -29,12 +29,13 @@ function routePermission(path,method){
   if(path.endsWith('/delete')||path.endsWith('/delete-preview'))return 'accounts.delete';
   if(path.endsWith('/hidden'))return 'accounts.hide';
   if(path.endsWith('/alias'))return 'accounts.edit';
+  if(path.endsWith('/reset-cards'))return method==='GET'?null:'accounts.edit';
  }
  return null;
 }
 
-/** 功能：包装现有服务，统一人员会话、操作权限与返回数据范围；参数：依赖包含领域实例、旧配对鉴权、HTTP读写及MCP查询；返回值：请求包装器、兼容鉴权与响应投影。 */
-export function createUserHttp({access,legacySecurity,readBody,send,source,lookup,secureRequest=req=>Boolean(req.socket.encrypted)}){
+/** 功能：包装现有服务，统一人员会话、操作权限与返回数据范围；参数：依赖包含重置卡领域实例、旧配对鉴权、HTTP读写及MCP查询；返回值：请求包装器、兼容鉴权与响应投影。 */
+export function createUserHttp({resetCards,access,legacySecurity,readBody,send,source,lookup,secureRequest=req=>Boolean(req.socket.encrypted)}){
  const context=new AsyncLocalStorage();
  const attempts=new Map();
 
@@ -107,7 +108,7 @@ export function createUserHttp({access,legacySecurity,readBody,send,source,looku
  /** 功能：设置或清除人员会话Cookie；参数：响应、令牌及HTTPS状态；返回值：无。 */
  function cookie(res,token,secure){res.setHeader('Set-Cookie',`codex_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token?43200:0}${secure?'; Secure':''}`);}
 
- /** 功能：处理人员认证和账号设备归属管理及用户删除；参数：请求、响应与上下文，DELETE /api/users/:id正文须含确认用户名；返回值：是否已完成响应，删除返回deleted_user_id且等待正文后重验权限。 */
+ /** 功能：处理人员认证、账号重置卡和账号设备归属管理及用户删除；参数：请求、响应与上下文，DELETE /api/users/:id正文须含确认用户名；返回值：是否已完成响应，删除返回deleted_user_id且等待正文后重验权限。 */
  async function handle(req,res,value){
   const {path}=value;
   if(path==='/api/auth/session'&&req.method==='GET'){
@@ -177,6 +178,17 @@ export function createUserHttp({access,legacySecurity,readBody,send,source,looku
    const user=requireRequest();
    if(!['accounts.assign','devices.assign'].some(permission=>access.has(user,permission))&&!(access.has(user,'users.directory')&&access.has(user,'users.manage')))throw denied('permission_denied');
    send(res,200,{users:access.listUsers().map(({id,name,username})=>({id,name,username}))});return true;
+  }
+  // 重置卡沿用账号范围；等待正文期间撤权时必须阻止写入。
+  const cards=/^\/api\/account\/([^/]+)\/reset-cards$/.exec(path);
+  if(cards){
+   let user=requireRequest();const id=decodeURIComponent(cards[1]);
+   if(!access.db.prepare('SELECT 1 FROM quota_snapshot WHERE account_id=? UNION SELECT 1 FROM account_alias WHERE account_id=? LIMIT 1').get(id,id))throw denied('unknown_account',404);
+   if(req.method==='GET'){send(res,200,resetCards.describe(id));return true;}
+   if(req.method!=='POST')throw denied('not_found',404);
+   requirePermission(user,'accounts.edit');const input=await body(req,res);
+   user=requireRequest();requirePermission(user,'accounts.edit');
+   send(res,200,resetCards.record(id,input,user.id));return true;
   }
   const account=/^\/api\/account\/([^/]+)\/profile$/.exec(path);
   if(account){

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import {IpLocations} from './ip-location.mjs';
+import {ResetCards} from './reset-cards.mjs';
 import {requestSource} from './proxy-source.mjs';
 import {BrowserBindings,browserToken,handleBrowserBindings} from './browser-bindings.mjs';
 import { handleAccountMcp, hasUsableQuota } from './account-mcp.mjs';
@@ -227,7 +228,8 @@ const legacySecurity = new PairingSecurity(db, CFG.bootstrap, {keyPath:CFG.db+'.
 const userAccess = new UserAccess(db);
 const wecomRouting = new WecomRouting(db,{access:userAccess,keyPath:CFG.db+'.wecom-key',sendGroup:sendWecomAlert});
 const deviceCountAlerts = new DeviceCountAlerts(db);
-const userHttp = createUserHttp({access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
+const resetCards = new ResetCards(db);
+const userHttp = createUserHttp({resetCards,access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
   secureRequest:req=>Boolean(req.socket.encrypted||(CFG.trustLoopbackProxy&&req.headers['x-forwarded-proto']==='https')),
   source:req=>{const remote=requestSource(req,CFG.trustLoopbackProxy);return remote!==null&&(CFG.trustLoopbackProxy||ipAllowed(remote))?remote:null;}});
 const security = userHttp.security;

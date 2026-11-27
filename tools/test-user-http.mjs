@@ -46,6 +46,15 @@ test('人员HTTP初始化、会话、账号多归属和设备隔离',async t=>{
  assert.equal((await request('/api/account-status/private-account',undefined,outsider.cookie)).status,404);
  assert.equal((await request('/api/account/public-account/alias',{display_name:'越权'},outsider.cookie)).status,403);
  assert.equal((await request('/api/users',undefined,outsider.cookie)).status,403);
+ // 重置卡的读取继承账号范围，写入需要编辑权限；真实额度不被登记改写。
+ assert.equal((await request('/api/account/private-account/reset-cards',undefined,outsider.cookie)).status,404);
+ assert.equal((await request('/api/account/public-account/reset-cards',{request_id:'synthetic-request-001',kind:'receive',quantity:2,occurred_at:1},outsider.cookie)).status,403);
+ const cardPath='/api/account/public-account/reset-cards';
+ const grantCard={request_id:'synthetic-request-001',kind:'receive',quantity:2,occurred_at:1};
+ const granted=await request(cardPath,grantCard,adminCookie);assert.equal(granted.status,200);assert.equal((await granted.json()).available,2);
+ assert.equal((await (await request(cardPath,grantCard,adminCookie)).json()).available,2);
+ assert.equal((await (await request(cardPath,undefined,outsider.cookie)).json()).available,2);
+ assert.equal((await request(cardPath,grantCard,adminCookie,{'x-requested-with':''})).status,403);
  const manager=await create('manager');assert.equal((await request('/api/users',{...manager.user,permissions:['users.manage','users.directory','menu.users']},adminCookie)).status,200);assert.equal((await request('/api/users',{id:1,username:'admin',name:'管理人',enabled:true,password:'synthetic-malicious-password'},manager.cookie)).status,403);
  const allocator=await create('allocator');assert.equal((await request('/api/users',{...allocator.user,permissions:['permissions.manage','users.directory','menu.users']},adminCookie)).status,200);assert.equal((await request('/api/users',{id:alice.user.id,permissions:['accounts.public','menu.accounts']},allocator.cookie)).status,200);assert.equal((await request('/api/users',{...alice.user,name:'越权改名'},allocator.cookie)).status,403);
  assert.equal((await request('/api/machine/1/profile',{name:'我的设备',asset_code:'A1',note:'内部备注',user_ids:[outsider.user.id]},adminCookie)).status,200);
