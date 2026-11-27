@@ -1,4 +1,24 @@
 import type { Machine, QuotaEntity, QuotaWindow } from './types';
+/**
+ * 功能：按原始重置锚点推算展示额度，新上报通过新快照自动覆盖推算。
+ * 参数：item 为原始账号或设备快照；now 为当前服务端基准 Unix 秒数。
+ * 返回值：独立展示对象，保留原快照，未知额度及无效周期保持原值。
+ */
+export function projectQuota<T extends QuotaEntity>(item:T,now:number):T {
+ const windows=item.windows.map(window=>{
+  // 服务端可能已滚动倒计时，必须使用原始锚点，避免把下次重置当成本次恢复依据。
+  const anchor=finite(window.reset_anchor_at)??(window.reset_estimated?null:finite(window.resets_at));
+  const minutes=finite(window.minutes);
+  if(!Number.isFinite(now)||anchor===null||anchor<=0||now<anchor||minutes===null||minutes<=0||finite(window.used_percent)===null)return window;
+  const period=minutes*60;
+  const resetsAt=anchor+(Math.floor((now-anchor)/period)+1)*period;
+  if(!Number.isFinite(resetsAt)||resetsAt<=now)return window;
+  return {...window,used_percent:0,resets_at:resetsAt,reset_anchor_at:anchor,reset_estimated:true,quota_estimated:true};
+ });
+ // 仅当全部窗口均明确可用时清除旧触顶提示，未恢复的周窗口和未知窗口继续保留保护。
+ const recovered=windows.some(window=>window.quota_estimated)&&windows.every(window=>finite(window.used_percent)!==null&&window.used_percent!<100);
+ return {...item,windows,hit_limit:recovered?null:item.hit_limit};
+}
 /** 功能：读取有限数值，保留未知；参数：value为原值；返回值：数值或null。 */
 export function finite(value:unknown):number|null{return typeof value==='number'&&Number.isFinite(value)?value:null;}
 /** 功能：按实际周期和服务端时间计算在线；参数：设备、服务端秒；返回值：布尔值。 */
@@ -9,6 +29,13 @@ export function primary(item:QuotaEntity):QuotaWindow|undefined{return item.wind
 export function remaining(item:QuotaEntity):number|null{const used=finite(primary(item)?.used_percent);return used===null?null:Math.max(0,100-used);}
 /** 功能：风险同时考虑所有窗口与触顶；参数：item；返回值：布尔值。 */
 export function risk(item:QuotaEntity):boolean{return Boolean(item.hit_limit)||item.windows.some(w=>(finite(w.used_percent)??-1)>=80);}
+/** 功能：按多选状态、主窗口剩余额度区间及预警组合筛选；参数：账号、状态集合、含两端的区间或null、是否仅预警；返回值：是否匹配，不将未知额度补为数值。 */
+export function matchesAccountFilter(item:QuotaEntity&{in_use:boolean},statuses:string[],range:[number,number]|null,riskOnly:boolean):boolean{
+ const status=item.in_use?'online':item.collected_at===null?'pending':'offline';
+ const left=remaining(item);
+ // 同类状态取并集，不同筛选取交集；未知额度无法证明在任何数值区间内。
+ return (!statuses.length||statuses.includes(status))&&(!range||(left!==null&&left>=range[0]&&left<=range[1]))&&(!riskOnly||risk(item));
+}
 /** 功能：格式化本地日期时间；参数：秒级Unix时间；返回值：中文本地时间。 */
 export function date(value:number|null|undefined):string{return value==null?'—':new Intl.DateTimeFormat('zh-CN',{dateStyle:'short',timeStyle:'medium',hour12:false}).format(value*1000);}
 /** 功能：格式化经过时间；参数：秒数；返回值：中文时长。 */

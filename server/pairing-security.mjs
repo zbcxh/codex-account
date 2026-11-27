@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 /** 功能：创建不含敏感内容的业务错误；参数：code 为错误码；返回值：带 HTTP 状态的错误。 */
 function rejected(code, status = 400) {
@@ -12,11 +13,13 @@ function equalDigest(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-/** 功能：管理管理员授权摘要及三种配对码；参数：db 为既有 SQLite 连接，initialBootstrap 为首次授权口令；返回值：安全管理实例。 */
+/** 功能：管理管理员授权摘要及可加密回查的三种配对码；参数：db为SQLite连接、initialBootstrap为初始口令、options.keyPath为独立密钥路径；返回值：安全管理实例。 */
 export class PairingSecurity {
-  /** 功能：初始化安全表和跨重启稳定的初始口令盐，不更改设备或额度；参数：db、initialBootstrap；返回值：实例。 */
-  constructor(db, initialBootstrap) {
+  /** 功能：初始化安全表、兼容旧库并保留稳定授权盐；参数：db、initialBootstrap、options.keyPath，省略路径仅供隔离测试使用临时密钥；返回值：实例。 */
+  constructor(db, initialBootstrap, options = {}) {
     this.db = db;
+    this.keyPath = options.keyPath ?? null;
+    this.codeKey = null;
     db.exec(`
       CREATE TABLE IF NOT EXISTS admin_authorization (
         id INTEGER PRIMARY KEY CHECK(id = 1), salt TEXT NOT NULL, digest TEXT NOT NULL, updated_at INTEGER NOT NULL
@@ -34,6 +37,10 @@ export class PairingSecurity {
         PRIMARY KEY(code_id, client_id)
       );
     `);
+    // 旧库只保存摘要，新增可空密文列后保留所有既有配对和核销记录。
+    if (!db.prepare('PRAGMA table_info(pairing_code)').all().some(column => column.name === 'encrypted_code')) {
+      db.exec('ALTER TABLE pairing_code ADD COLUMN encrypted_code TEXT');
+    }
     const saved = db.prepare('SELECT salt, digest FROM admin_authorization WHERE id=1').get();
     // 旧配置仅作为初始来源；一旦页面修改，持久化摘要优先，重启不能复活旧口令。
     if (!saved && initialBootstrap) {
@@ -72,7 +79,28 @@ export class PairingSecurity {
     this.admin = value;
   }
 
-  /** 功能：创建仅供配对的高熵随机码；参数：body 含名称、类型及可选有效期；返回值：仅此一次返回的明文和安全元数据。 */
+  /** 功能：读取独立加密密钥，仅首次创建新码时允许初始化；参数：create是否允许首次创建；返回值：32字节密钥，缺失或损坏时抛受控错误。 */
+  pairingKey(create = false) {
+    if (this.codeKey) return this.codeKey;
+    if (!this.keyPath) {
+      if (!create) throw rejected('pairing_code_not_recoverable',409);
+      return this.codeKey = crypto.randomBytes(32);
+    }
+    try {
+      if (create && !fs.existsSync(this.keyPath)) {
+        // 已有密文时不能生成另一把密钥，避免把丢失密钥的故障变成静默数据丢失。
+        if (this.db.prepare('SELECT 1 FROM pairing_code WHERE encrypted_code IS NOT NULL LIMIT 1').get()) throw rejected('pairing_code_not_recoverable',409);
+        try { fs.writeFileSync(this.keyPath,crypto.randomBytes(32),{flag:'wx',mode:0o600}); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
+      const key = fs.readFileSync(this.keyPath);
+      if (key.length !== 32) throw new Error('invalid_key');
+      this.codeKey = key;
+      return key;
+    } catch { throw rejected('pairing_code_not_recoverable',409); }
+  }
+
+  /** 功能：创建并加密保存高熵配对码；参数：body含名称、类型及Unix秒有效期；返回值：明文和安全元数据，有效期间可由管理员再次查询。 */
   createCode(body) {
     const now = Math.floor(Date.now()/1000);
     const { kind } = body;
@@ -87,17 +115,44 @@ export class PairingSecurity {
         (kind !== 'permanent' && end === null) || (kind === 'permanent' && body.expires_at != null)) throw rejected('bad_pairing_time');
     const code = crypto.randomBytes(24).toString('base64url');
     const digest = crypto.createHash('sha256').update(code).digest('hex');
-    const row = this.db.prepare('INSERT INTO pairing_code(name,kind,digest,starts_at,expires_at,created_at) VALUES(?,?,?,?,?,?)').run(name,kind,digest,start,end,now);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm',this.pairingKey(true),iv);
+    // 认证摘要绑定当前配对码，防止不同记录的密文被交换后返回错误秘密。
+    cipher.setAAD(Buffer.from(digest));
+    const ciphertext = Buffer.concat([cipher.update(code,'utf8'),cipher.final()]);
+    const encrypted = JSON.stringify({v:1,iv:iv.toString('base64'),tag:cipher.getAuthTag().toString('base64'),data:ciphertext.toString('base64')});
+    const row = this.db.prepare('INSERT INTO pairing_code(name,kind,digest,starts_at,expires_at,created_at,encrypted_code) VALUES(?,?,?,?,?,?,?)').run(name,kind,digest,start,end,now,encrypted);
     return { id: Number(row.lastInsertRowid), code, kind, starts_at: start, expires_at: end };
   }
 
-  /** 功能：列出配对码管理元数据；参数：无；返回值：不含明文及摘要的列表。 */
+  /** 功能：列出配对码管理元数据；参数：无；返回值：不含明文、密文及摘要的列表，can_reveal表示有效且保存有可回查密文。 */
   listCodes() {
     const now = Math.floor(Date.now()/1000);
-    return this.db.prepare(`SELECT id,name,kind,starts_at,expires_at,created_at,revoked_at,uses,last_used_at FROM pairing_code ORDER BY id DESC`).all().map(row => ({
-      ...row, status: row.revoked_at !== null ? 'revoked' : row.kind === 'single' && row.uses > 0 ? 'used' :
+    return this.db.prepare(`SELECT id,name,kind,starts_at,expires_at,created_at,revoked_at,uses,last_used_at,encrypted_code IS NOT NULL AS recoverable FROM pairing_code ORDER BY id DESC`).all().map(({recoverable,...row}) => ({
+      ...row, can_reveal:Boolean(recoverable)&&row.revoked_at===null&&now>=row.starts_at&&(row.expires_at===null||now<row.expires_at)&&!(row.kind==='single'&&row.uses>0),
+      status: row.revoked_at !== null ? 'revoked' : row.kind === 'single' && row.uses > 0 ? 'used' :
         row.expires_at !== null && now >= row.expires_at ? 'expired' : now < row.starts_at ? 'scheduled' : 'active'
     }));
+  }
+
+  /** 功能：读取仍在有效期间的配对码；参数：id为正整数编号；返回值：code明文及Unix秒有效期，历史摘要或解密失败返回受控错误。 */
+  revealCode(id) {
+    if (!Number.isSafeInteger(id) || id < 1) throw rejected('bad_pairing_id');
+    const row = this.db.prepare('SELECT * FROM pairing_code WHERE id=?').get(id);
+    if (!row) throw rejected('unknown_pairing_code',404);
+    const now = Math.floor(Date.now()/1000);
+    if (row.revoked_at!==null || now<row.starts_at || (row.expires_at!==null&&now>=row.expires_at) || (row.kind==='single'&&row.uses>0)) throw rejected('pairing_code_unavailable',409);
+    if (!row.encrypted_code) throw rejected('pairing_code_not_recoverable',409);
+    try {
+      const sealed = JSON.parse(row.encrypted_code);
+      if (sealed.v !== 1) throw new Error('invalid_cipher');
+      const decipher = crypto.createDecipheriv('aes-256-gcm',this.pairingKey(),Buffer.from(sealed.iv,'base64'));
+      decipher.setAAD(Buffer.from(row.digest));
+      decipher.setAuthTag(Buffer.from(sealed.tag,'base64'));
+      const code = Buffer.concat([decipher.update(Buffer.from(sealed.data,'base64')),decipher.final()]).toString('utf8');
+      if (!equalDigest(crypto.createHash('sha256').update(code).digest('hex'),row.digest)) throw new Error('invalid_digest');
+      return {id:row.id,code,starts_at:row.starts_at,expires_at:row.expires_at};
+    } catch { throw rejected('pairing_code_not_recoverable',409); }
   }
 
   /** 功能：撤销配对码，保留已配对设备；参数：id 为配对码编号；返回值：无。 */

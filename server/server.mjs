@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {IpLocations} from './ip-location.mjs';
 import {requestSource} from './proxy-source.mjs';
 import {BrowserBindings,browserToken,handleBrowserBindings} from './browser-bindings.mjs';
 import { handleAccountMcp, hasUsableQuota } from './account-mcp.mjs';
@@ -16,6 +17,10 @@ import { AccountRecords } from './account-records.mjs';
 import { DeviceMerge } from './device-merge.mjs';
 import { Ota, verifyManifest } from './ota.mjs';
 import {onlineWindowSeconds,isReportOnline,REPORT_GRACE_SECONDS} from './online-status.mjs';
+import {UserAccess} from './user-access.mjs';
+import {createUserHttp} from './user-http.mjs';
+import {WecomRouting} from './wecom-routing.mjs';
+import {DeviceCountAlerts} from './device-count-alerts.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -74,11 +79,12 @@ function parseWecomWebhook(value) {
   return null;
 }
 
-/** 功能：记录触发并向企微发送提醒；参数：content 为文本，kind 为提醒类型，deviceName 为触发设备显示名或 null；返回值：发送结果 Promise，记录时间为 Unix 秒。 */
-async function sendWecomAlert(content, kind, deviceName = null) {
+/** 功能：记录触发并向公共池群机器人发送提醒；参数：content文本、kind类型、deviceName设备显示名或null、accountId账号或null；返回值：发送结果Promise，时间为Unix秒，不用于专属账号路由。 */
+async function sendWecomAlert(content, kind, deviceName = null, accountId = null) {
   const target = wecomWebhook;
   if (!target) return false;
   const id = recordWecomDelivery.run(kind, nowSec(), deviceName).lastInsertRowid;
+  db.prepare("UPDATE wecom_delivery SET channel='group',account_id=? WHERE id=?").run(accountId,id);
   try {
     const response = await fetch(target, {
       method: 'POST',
@@ -146,6 +152,7 @@ function sameSecret(a, b) {
 
 fs.mkdirSync(path.dirname(CFG.db), { recursive: true });
 const db = new DatabaseSync(CFG.db);
+const ipLocations = new IpLocations({db});
 // 同步数据库等待必须有界，避免外部读连接占锁时长时间阻塞整个 HTTP 事件循环。
 db.exec('PRAGMA busy_timeout=1000');
 db.exec(fs.readFileSync(path.join(HERE, 'schema.sql'), 'utf8'));
@@ -194,12 +201,36 @@ async function handleWecomTest(req, res) {
   if (!wecomWebhook) return send(res, 409, { error: 'wecom_disabled' });
   return send(res, 200, { sent: await sendWecomAlert('【测试】codex-accounts 企业微信提醒连通性测试。', 'test') });
 }
+/** 功能：读取或保存专属池应用私发配置；参数：请求、响应及是否保存，正文含enabled、corp_id、agent_id、可选secret；返回值：脱敏配置与安全错误，不返回Secret或令牌。 */
+async function handleWecomApplication(req,res,save){
+ res.setHeader('Cache-Control','no-store');
+ if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
+ try{
+  if(save){
+   const body=JSON.parse((await readBody(req,res,4096))||'{}');
+   // 凭据写入不能沿用正文等待前的权限，人员禁用或撤权立即生效。
+   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
+   return send(res,200,wecomRouting.save(body));
+  }
+  return send(res,200,wecomRouting.status());
+ }catch(error){
+  if(error?.code===413)return;
+  return send(res,error.publicCode?400:error instanceof SyntaxError?400:500,{error:error.publicCode??(error instanceof SyntaxError?'bad_json':'application_operation_failed')});
+ }
+}
 const reporting = new ReportingConfig(db);
 const migration = new ServerMigration(db);
 const cleanup = new HistoryCleanup(db, CFG.retentionDays);
 const deviceMerge = new DeviceMerge(db, id => onlineWindowSeconds(reporting.describe(id).applied_interval_minutes));
 const accountRecords = new AccountRecords(db, id => onlineWindowSeconds(reporting.describe(id).applied_interval_minutes));
-const security = new PairingSecurity(db, CFG.bootstrap);
+const legacySecurity = new PairingSecurity(db, CFG.bootstrap, {keyPath:CFG.db+'.pairing-key'});
+const userAccess = new UserAccess(db);
+const wecomRouting = new WecomRouting(db,{access:userAccess,keyPath:CFG.db+'.wecom-key',sendGroup:sendWecomAlert});
+const deviceCountAlerts = new DeviceCountAlerts(db);
+const userHttp = createUserHttp({access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
+  secureRequest:req=>Boolean(req.socket.encrypted||(CFG.trustLoopbackProxy&&req.headers['x-forwarded-proto']==='https')),
+  source:req=>{const remote=requestSource(req,CFG.trustLoopbackProxy);return remote!==null&&(CFG.trustLoopbackProxy||ipAllowed(remote))?remote:null;}});
+const security = userHttp.security;
 const ota = new Ota(db);
 /** 功能：为浏览器凭证提供当前设备身份及实际在线参数；参数：设备ID；返回值：设备或null，不返回令牌。 */
 function browserMachine(id) {
@@ -326,8 +357,9 @@ function handlePair(req, res, body, remote) {
   }
 }
 
-/** 功能：管理页面修改授权及生成/列出/撤销配对码；参数：req、res、pathname 为请求、响应及路由；返回值：安全管理响应。 */
+/** 功能：管理授权及生成、列出、查看、撤销配对码；参数：req、res、pathname，查看/:id/reveal正文为空对象；返回值：查看返回code和Unix秒有效期，其余返回安全元数据，均禁止缓存且须当前管理员授权。 */
 async function handleSecurity(req,res,pathname) {
+  res.setHeader('Cache-Control','no-store');
   if (!security.verifyAdmin(req.headers['x-quota-bootstrap'])) return send(res,403,{ error:'bad_bootstrap' });
   try {
     const body = JSON.parse((await readBody(req,res,4096)) || '{}');
@@ -345,6 +377,9 @@ async function handleSecurity(req,res,pathname) {
     }
     if (pathname === '/api/pairing-codes/list') return send(res,200,{ ok:true,codes:security.listCodes(),server_now:nowSec() });
     if (pathname === '/api/pairing-codes') return send(res,200,{ ok:true,...security.createCode(body) });
+    // 查看入口也在读取正文后重新鉴权，避免轮换期间泄露仍有效的配对码。
+    const reveal = /^\/api\/pairing-codes\/(\d+)\/reveal$/.exec(pathname);
+    if (reveal) return send(res,200,{ok:true,...security.revealCode(Number(reveal[1])),server_now:nowSec()});
     const match = /^\/api\/pairing-codes\/(\d+)\/revoke$/.exec(pathname);
     if (!match) return send(res,404,{ error:'not_found' });
     security.revokeCode(Number(match[1]));
@@ -437,24 +472,8 @@ function handleReport(req, res, body, machine, remote) {
   }
   db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
-  // 仅在本次上报使设备进入该账号的在线集合时计数，重复上报和历史补传不再次触发。
-  if (wecomWebhook && base.account_id && (before.account_id !== base.account_id || before.stale !== 'green')
-      && Q.latestReportOfMachine.get(machine.machine_id)?.last_report_id === reportId) {
-    try {
-      const machines = Q.machines.all()
-        .filter((m) => !deviceMerge.isMerged(m.machine_id))
-        .map((m) => describeMachine(m, reportedAt))
-        .filter((m) => m.account_id === base.account_id && m.stale === 'green');
-      if (machines.length >= 3 && machines.some((m) => m.machine_id === machine.machine_id)) {
-        // 提醒沿用面板映射名，方便群成员对应账号；未映射时保留 ID 回退。
-        const name = aliasMap().get(base.account_id)?.display_name || base.account_id.slice(-8);
-        const deviceName = before.label;
-        void sendWecomAlert(`Codex 账号 ${name} 的【${deviceName}】上线，当前有 ${machines.length} 台设备在线。`, 'devices', deviceName);
-      }
-    } catch {
-      console.warn('企微设备提醒计算失败。');
-    }
-  }
+  // 统一进入持久阈值通道；旧逐台上线通知会在持续超限时重复发信，不能并行保留。
+  void notifyAdminDeviceCounts();
   return send(res, 200, { ok: true, is_duplicate: isDuplicate === 1, report_id: reportId, server_now: reportedAt, reporting_config: reporting.forClient(machine.machine_id), migration_config: migration.describe(machine.machine_id) });
 }
 
@@ -719,20 +738,20 @@ function aliasMap() {
   return m;
 }
 
-/** 功能：按完整 ID 或唯一别名查询可见账号的在线设备；参数：query 为账号标识，mode 为工具名，filters 为状态及在线、离线精确数量筛选；返回值：查询状态、设备显示名及 Unix 秒时间。 */
-function lookupAccountDevices(query, mode = 'get_codex_account_status', filters = {}) {
+/** 功能：按人员可见范围查询账号与设备；参数：query账号标识、mode工具名、filters筛选及visibleAccount范围判定；返回值：范围内的账号状态与Unix秒时间，先过滤再推荐。 */
+function lookupAccountDevices(query, mode = 'get_codex_account_status', filters = {}, visibleAccount = () => true) {
   const serverNow = nowSec();
   const statusMap = new Map(Q.accountStatuses.all().map((row) => [row.account_id, row.status]));
   const hidden = new Set(Q.hiddenAccounts.all().map((row) => row.account_id));
   const aliases = aliasMap();
-  const ids = new Set([...Q.acctIds.all().map((row) => row.account_id), ...aliases.keys()]);
+  const ids = new Set([...Q.acctIds.all().map((row) => row.account_id), ...aliases.keys()].filter(visibleAccount));
   // 完整 ID 优先，重名不猜测；隐藏账号和不存在的账号返回相同状态。
   const matches = ids.has(query) ? [query] : [...ids].filter((id) => aliases.get(id)?.display_name === query);
   const visible = matches.filter((id) => !hidden.has(id));
   if (mode !== 'get_codex_account_status') {
     const accountHeads = new Map(accountRecords.heads().map(({account_id,rows}) => [account_id, rows]));
     const usableAccounts = new Set(accountRecords.heads().filter(({rows}) => hasUsableQuota(rows)).map(({account_id}) => account_id));
-    const rows = Q.acctIds.all().filter(row => !hidden.has(row.account_id)).map(row => {
+    const rows = Q.acctIds.all().filter(row => visibleAccount(row.account_id)&&!hidden.has(row.account_id)).map(row => {
       const latest = Q.acctLatest.get(row.account_id) ?? null;
       const machines = Q.machines.all().filter(machine => !deviceMerge.isMerged(machine.machine_id)).map(machine => describeMachine(machine, serverNow)).filter(machine => machine.account_id === row.account_id);
       return {account_id:row.account_id, windows:(accountHeads.get(row.account_id)??[]).map(window=>({used_percent:window.used_percent,remaining_percent:typeof window.used_percent === 'number' ? Math.max(0,100-window.used_percent) : null})), balance:latest?.balance??null, used_percent:accountHeads.get(row.account_id)?.[0]?.used_percent??null, resets_at:latest ? rollReset(latest.resets_at,latest.window_minutes,serverNow).resets_at : null, online_count:machines.filter(machine=>machine.stale==='green').length, offline_count:machines.filter(machine=>machine.stale!=='green').length, status:statusMap.get(row.account_id)??'unknown', display_name:aliases.get(row.account_id)?.display_name??null};
@@ -781,13 +800,15 @@ function withDisplayName(list, aliases) {
 /**
  * 功能描述：生成面板主状态，并返回默认周期与每台设备的实际在线窗口。
  * 参数：req 为 HTTP 请求；res 为 HTTP 响应。
- * 返回值：写入账号分组、机器状态、映射及刷新时效的 HTTP JSON 响应，账号关联设备的 last_reported_at 为该账号最后上报秒时间。
+ * 返回值：写入账号分组、机器状态、映射及刷新时效的 HTTP JSON 响应；设备ip_location为缓存国家、省市、运营商或内网/未知状态，账号关联设备的 last_reported_at 为该账号最后上报秒时间。
  */
 function handleState(req, res) {
   const serverNow = nowSec();
   const aliases = aliasMap();
   const hidden = new Set(Q.hiddenAccounts.all().map((r) => r.account_id));
   const machines = withDisplayName(Q.machines.all().filter(m=>!deviceMerge.isMerged(m.machine_id)).map((m) => describeMachine(m, serverNow)), aliases)
+    // 归属地只在面板快照读取时后台查询，不阻塞额度上报或通知检查。
+    .map(m=>({...m,ip_location:ipLocations.describe(m.last_ip,m.machine_id)}))
     .map((m) => hidden.has(m.account_id) ? {
       ...m, account_hidden: true, account_id: null, account_known: false, plan_type: null,
       balance: null, has_credits: null, unlimited: null, hit_limit: null, windows: [],
@@ -982,8 +1003,10 @@ function handleOtaDownload(req,res,pathname){
   res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.size,'cache-control':'no-store','x-content-type-options':'nosniff'});
   const stream=fs.createReadStream('',{fd:artifact.fd,autoClose:true,start:0,end:artifact.size-1,highWaterMark:65536});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
 }
+/** 功能：统一输出JSON并在成功查询时实施人员数据范围；参数：响应、HTTP状态及对象；返回值：无。 */
 function send(res, status, payload) {
   if (res.headersSent || res.writableEnded) return;
+  if(status===200)payload=userHttp.project(payload);
   const body = JSON.stringify(payload);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
   res.end(body);
@@ -1078,14 +1101,17 @@ const server = http.createServer(async (req, res) => {
     // 读取闸门：配对/上报这两个写入接口不受限，否则新机器永远接不上。
     const isClientWrite = req.method === 'POST' && ['/api/pair', '/api/report', '/api/client/reporting-ack', '/api/client/migration-proof', '/api/client/migration-validate', '/api/client/migration-ack', '/api/client/ota/poll', '/api/client/ota/ack'].includes(pathname);
     if (req.method === 'GET' && /^\/api\/client\/ota\/download\/[a-f0-9-]{36}$/.test(pathname)) return handleOtaDownload(req,res,pathname);
-    if (READ_GATE && !isClientWrite && !(panelVersion && req.method === 'GET' && !pathname.startsWith('/api/')) && !isLoopback(remote) && !ipReadAllowed(remote) && !browserBindings.status(browserToken(req.headers.cookie)).online) {
+    // 默认构建与版本构建均须开放登录静态资源；业务API继续受旧读取闸门及人员鉴权保护。
+    if (READ_GATE && !req.userSessionAuthorized && !isClientWrite && !(req.method === 'GET' && !pathname.startsWith('/api/')) && !isLoopback(remote) && !ipReadAllowed(remote) && !browserBindings.status(browserToken(req.headers.cookie)).online) {
       return denyRead(pathname, res, remote);
     }
     if (req.method === 'POST' && (pathname === '/api/wecom/status' || pathname === '/api/wecom/save')) {
       return await handleWecomSettings(req, res, pathname === '/api/wecom/save');
     }
     if (req.method === 'POST' && pathname === '/api/wecom/test') return await handleWecomTest(req, res);
-    if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/revoke$/.test(pathname))) {
+    if(req.method==='POST'&&['/api/wecom/app/status','/api/wecom/app/save'].includes(pathname))return await handleWecomApplication(req,res,pathname.endsWith('/save'));
+    // 配对码的查看与撤销共享管理员路由，编号和操作名均严格匹配。
+    if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/(revoke|reveal)$/.test(pathname))) {
       return await handleSecurity(req,res,pathname);
     }
     if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases'].includes(pathname)) return await handleOta(req,res,pathname);
@@ -1108,6 +1134,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/state') return handleState(req, res);
     if (req.method === 'GET' && pathname === '/api/accounts') return handleAccounts(req, res, url.searchParams.get('include_hidden') === '1');
     if ((req.method === 'GET' || req.method === 'POST') && /^\/api\/account-status\/[^/]+$/.test(pathname)) return await handleAccountStatus(req, res, pathname);
+    // 独立周期页面不依赖总览快照，读取仍经过人员菜单与设置操作权限校验。
+    if (req.method === 'GET' && pathname === '/api/reporting-config') {
+      if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
+      return send(res,200,{reporting_config:reporting.policy()});
+    }
     if (req.method === 'POST' && pathname === '/api/reporting-config') return await handleReportingConfig(req, res, null);
     if (req.method === 'POST' && /^\/api\/machine\/\d+\/reporting-config$/.test(pathname)) {
       return await handleReportingConfig(req, res, Number(pathname.split('/')[3]));
@@ -1191,6 +1222,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// 保留原有分派器及其隔离测试入口，在外层统一处理人员会话和直接权限。
+const originalRequestHandler=server.listeners('request')[0];
+server.removeListener('request',originalRequestHandler);
+server.on('request',userHttp.wrap(originalRequestHandler));
+
 /**
  * 功能：管理历史保留策略、只读预览与一次性确认删除，所有操作要求管理员授权。
  * 参数：req/res 为 HTTP 对象；pathname 区分 policy、save、preview、execute；请求含天数/版本或预览凭证/确认文本。
@@ -1227,7 +1263,7 @@ setInterval(purge, 6 * 60 * 60 * 1000).unref();
 
 /** 功能：推送最新账号读数中到点的原始重置窗口；参数：无；返回值：无。 */
 function notifyQuotaResets() {
-  if (!wecomWebhook) return;
+  if (!wecomWebhook&&!wecomRouting.status().enabled) return;
   try {
     const now = nowSec();
     const hidden = new Set(Q.hiddenAccounts.all().map((row) => row.account_id));
@@ -1245,7 +1281,7 @@ function notifyQuotaResets() {
         if (!claimResetNotice.run(group.account_id, window.kind, at).changes) continue;
         const name = aliases.get(group.account_id)?.display_name || group.account_id.slice(-8);
         const kind = window.kind === 'primary' ? '主窗口' : '次窗口';
-        void sendWecomAlert(`Codex 账号 ${name} 的额度${kind}已到预计重置时间。`, 'reset_' + window.kind);
+        void wecomRouting.sendForAccount(group.account_id,`Codex 账号 ${name} 的额度${kind}已到预计重置时间。`, 'reset_' + window.kind).catch(()=>console.warn('企微额度重置提醒发送失败。'));
       }
     }
   } catch {
@@ -1254,6 +1290,19 @@ function notifyQuotaResets() {
 }
 
 setInterval(notifyQuotaResets, 15000).unref();
+
+/** 功能：按面板在线口径检查群机器人设备阈值提醒；参数：无；返回值：检查及投递完成的Promise。 */
+async function notifyAdminDeviceCounts() {
+  try {
+    const now = nowSec();
+    const machines = Q.machines.all().filter(machine => !deviceMerge.isMerged(machine.machine_id))
+      .map(machine => describeMachine(machine, now));
+    await deviceCountAlerts.check(machines, aliasMap(), (accountId, content) => sendWecomAlert(content, 'device_count', null, accountId));
+  } catch {
+    console.warn('企微管理员设备数量提醒检查失败。');
+  }
+}
+setInterval(notifyAdminDeviceCounts, 15000).unref();
 
 server.listen(CFG.port, CFG.host, () => {
   console.log(`codex-quota server on http://${CFG.host}:${CFG.port}  db=${CFG.db}`);
