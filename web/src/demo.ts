@@ -14,6 +14,8 @@ for(const [key,label,path] of [['mcp','MCP接入','/mcp-access'],['reporting','�
 // 合并演示入口，旧功能仍由合并页中的细粒度权限控制。
 for(let index=demoMenus.length-1;index>=0;index--)if(['mcp','reporting','migration','cleanup'].includes(demoMenus[index]!.key))demoMenus.splice(index,1);
 demoMenus.find(menu=>menu.key==='notifications')!.label='消息推送配置';
+// 独立升级菜单与正式服务一致，演示仍只使用合成数据。
+demoMenus.push({key:'ota',label:'升级采集器',path:'/ota',sort_order:5,enabled:true,permission:'menu.ota',parent_key:'account_admin'});
 const demoPermissions=[...demoMenus.filter(menu=>menu.permission).map(menu=>menu.permission!),'menus.manage','accounts.public','accounts.all','accounts.edit','accounts.assign','accounts.hide','accounts.delete','devices.manage','devices.assign','pairing.manage','settings.reporting','settings.migration','settings.cleanup','notifications.manage','mcp.access','ota.manage','users.self','users.directory','users.manage','permissions.manage'];
 let demoSignedIn=true;const demoUser={id:1,username:'demo',name:'演示用户',enabled:true,permissions:demoPermissions};
 const profiles=new Map<string,Record<string,unknown>>();
@@ -80,3 +82,4 @@ export async function demoRequest<T>(path:string,options:{method?:string;body?:u
  const match=path.match(/^\/api\/account\/([^/]+)\/(alias|hidden)$/);if(match){const id=decodeURIComponent(match[1]);let a=aliases.find(a=>a.account_id===id);if(!a){a={account_id:id,display_name:null,owner:null,note:null};aliases.push(a);}if(match[2]==='hidden')a.hidden=options.method!=='DELETE';else if(options.method==='DELETE'){a.display_name=null;a.owner=null;a.note=null;}else Object.assign(a,body);for(const m of machines.filter(m=>m.account_id===id)){m.display_name=a.display_name;m.owner=a.owner;}return {ok:true} as T;}
  throw new Error('演示模式未提供此操作');
 }
+

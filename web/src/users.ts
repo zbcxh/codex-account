@@ -1,5 +1,20 @@
 import type {SessionUser} from './auth';
 
+/** 功能：按设备名称合并授权候选；参数：服务端已授权设备；返回值：按首次出现顺序排列的名称与硬件编号组。 */
+export function groupDeviceNames(devices:{machine_id:number;label:string}[]):{label:string;machine_ids:number[]}[]{
+ const groups=new Map<string,Set<number>>();
+ // 仅分组服务端返回的候选，不按同名推断列表外设备或扩大操作人范围。
+ for(const device of devices){if(!groups.has(device.label))groups.set(device.label,new Set());groups.get(device.label)!.add(device.machine_id);}
+ return [...groups].map(([label,ids])=>({label,machine_ids:[...ids]}));
+}
+
+/** 功能：将选中的名称展开为全部候选硬件，保留候选外的原授权；参数：候选组、选中名称和原编号；返回值：去重硬件编号。 */
+export function expandDeviceNames(groups:{label:string;machine_ids:number[]}[],names:string[],existing:number[]):number[]{
+ const known=new Set(groups.flatMap(group=>group.machine_ids)),selected=new Set(names);
+ // 不能因候选范围有限而静默删除未展示的原授权；最终写入权限仍由服务端校验。
+ return [...new Set([...existing.filter(id=>!known.has(id)),...groups.filter(group=>selected.has(group.label)).flatMap(group=>group.machine_ids)])];
+}
+
 /** 功能：按姓名、用户名和启用状态筛选已授权用户；参数：users为安全目录，query为查询文本，status为状态；返回值：匹配用户，不改变原列表。 */
 export function filterUsers(users:SessionUser[],query:string,status:'all'|'enabled'|'disabled'):SessionUser[]{
  const needle=query.trim().toLocaleLowerCase();

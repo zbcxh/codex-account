@@ -22,7 +22,7 @@ export const useData=defineStore('data',()=>{
   return {...account,machines:members,in_use:count>0,active_machine_count:count};
  })||[]);
  /** 功能：合并重复刷新，失败保留最后快照并区分读取闸门；参数：无；返回值：异步完成。 */
- function refresh():Promise<void>{const auth=useAuth();if(!auth.user||!auth.menus.some(menu=>['overview','accounts','devices','mapping'].includes(menu.key)))return Promise.resolve();if(pending)return pending;loading.value=true;controller=new AbortController();const current=++generation;pending=(async()=>{try{const data=await api.state(controller!.signal);if(current!==generation)return;if(!Array.isArray(data.accounts)||!Array.isArray(data.machines))throw new Error('快照格式不兼容');rawSnapshot.value=data;origin=performance.now();tick.value=origin;fetchedAt.value=Date.now();error.value='';readLocked.value=false;}catch(e){if(current!==generation)return;if(e instanceof DOMException&&e.name==='AbortError')return;readLocked.value=e instanceof ApiError&&e.code==='not_paired';error.value=e instanceof Error?e.message:'读取失败';}finally{if(current===generation){loading.value=false;pending=null;}}})();return pending;}
+ function refresh():Promise<void>{const auth=useAuth();if(!auth.user||!auth.menus.some(menu=>['overview','accounts','devices','mapping','ota'].includes(menu.key)))return Promise.resolve();if(pending)return pending;loading.value=true;controller=new AbortController();const current=++generation;pending=(async()=>{try{const data=await api.state(controller!.signal);if(current!==generation)return;if(!Array.isArray(data.accounts)||!Array.isArray(data.machines))throw new Error('快照格式不兼容');rawSnapshot.value=data;origin=performance.now();tick.value=origin;fetchedAt.value=Date.now();error.value='';readLocked.value=false;}catch(e){if(current!==generation)return;if(e instanceof DOMException&&e.name==='AbortError')return;readLocked.value=e instanceof ApiError&&e.code==='not_paired';error.value=e instanceof Error?e.message:'读取失败';}finally{if(current===generation){loading.value=false;pending=null;}}})();return pending;}
  /** 功能：取消离开应用时的请求；参数：无；返回值：无。 */
  function dispose(){controller?.abort();}
  /** 功能：清除退出登录后的快照并丢弃迟到请求；参数：无；返回值：无。 */
@@ -40,3 +40,4 @@ export const useUI=defineStore('ui',()=>{
  function reset(){action.value=null;codes.value=[];codesLoaded.value=false;authOpen.value=false;setCredential('');} 
  return {can:auth.can,reset,authorized,authOpen,action,codes,codesLoaded,credential,open};
 });
+

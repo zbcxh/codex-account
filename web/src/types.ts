@@ -1,3 +1,4 @@
+import type {OfficialResetCards} from './reset-cards';
 /** 功能：描述额度窗口及展示推算标记；参数：服务端窗口读数；返回值：Unix秒重置时间和比例，quota_estimated仅由前端推算展示使用。 */
 export interface QuotaWindow {kind:string;label:string;minutes:number|null;used_percent:number|null;resets_at:number|null;reset_estimated?:boolean;reset_anchor_at?:number|null;quota_estimated?:boolean}
 export interface Reporting {default_interval_minutes?:number;actual_known?:boolean;applied_interval_minutes:number;desired_interval_minutes:number;override_interval_minutes:number|null;pending:boolean;apply_error?:string|null;version?:number}
@@ -5,10 +6,11 @@ export interface Reporting {default_interval_minutes?:number;actual_known?:boole
 export interface Member {machine_id:number;label:string;stale:string;age_sec:number|null;last_reported_at?:number|null}
 export interface QuotaEntity {account_id:string|null;display_name?:string|null;owner?:string|null;plan_type:string|null;windows:QuotaWindow[];collected_at:number|null;balance:string|null;has_credits:boolean|null;unlimited:boolean|null;hit_limit?:string|null;source?:string|null}
 /** 功能：设备读模型；参数：服务端快照；返回值：设备状态与对应最新报告的采集器元数据，旧接口缺省或未知为空。 */
-export interface Machine extends QuotaEntity {owned?:boolean;account_redacted?:boolean;device_profile?:DeviceProfile;machine_id:number;client_id:string;label:string;hostname:string|null;last_ip?:string|null;ip_location?:IpLocation;last_ok_at:number|null;online_since?:number|null;age_sec:number|null;stale:string;online_window_sec:number;has_report:boolean;account_known:boolean;account_hidden?:boolean;cli_version:string|null;collector_version?:string|null;collector_build?:string|null;collector_sha256?:string|null;reporting:Reporting;skew_sec:number|null}
+export interface Machine extends QuotaEntity {deleted_at?:number|null;owned?:boolean;account_redacted?:boolean;device_profile?:DeviceProfile;machine_id:number;client_id:string;label:string;hostname:string|null;last_ip?:string|null;ip_location?:IpLocation;last_ok_at:number|null;online_since?:number|null;age_sec:number|null;stale:string;online_window_sec:number;has_report:boolean;account_known:boolean;account_hidden?:boolean;cli_version:string|null;collector_version?:string|null;collector_build?:string|null;collector_sha256?:string|null;reporting:Reporting;skew_sec:number|null}
 /** 功能：最近来源IP的归属地；参数：服务端设备快照可选字段；返回值：状态及可空的国家、省、市、运营商，不代表物理位置。 */
 export interface IpLocation {status:'resolved'|'private'|'unknown';country?:string|null;region?:string|null;city?:string|null;isp?:string|null}
-export interface Account extends QuotaEntity {pool?:'public'|'private';user_ids?:number[];key:string;machines:Member[];active_machine_count:number;in_use:boolean;divergence?:boolean;reset_mismatch?:boolean}
+/** 功能：账号额度投影；参数：授权账号快照；返回值：owner_names可选专属人员名称数组，旧服务缺省时保持未知，不从负责人推断。 */
+export interface Account extends QuotaEntity {owner_names?:string[];account_monitor?:Record<string,unknown>;reset_cards?:OfficialResetCards;pool?:'public'|'private';user_ids?:number[];key:string;machines:Member[];active_machine_count:number;in_use:boolean;divergence?:boolean;reset_mismatch?:boolean}
 export interface Alias {pool?:'public'|'private';user_ids?:number[];account_status?:'normal'|'restricted'|'unknown';account_id:string;display_name:string|null;owner:string|null;note:string|null;hidden?:boolean;used_percent?:number|null;active_machine_count?:number;last_reported_at?:number|null;plan_type?:string|null}
 export interface Snapshot {server_now:number;accounts:Account[];machines:Machine[];aliases:Alias[];reporting_config:{default_interval_minutes:number;version:number}}
 export type CodeKind='single'|'timed'|'permanent';
@@ -21,7 +23,7 @@ export interface OtaRelease {release_seq:number;version:string;platform:string;k
 /** 功能：描述当前设备已上报的可信升级能力；参数：列表响应；返回值：绑定设备身份、最高接受序号与本机可信根。 */
 export interface OtaCapability {machine_id:number;client_id:string;seq:number;key_id:string}
 /** 功能：描述设备升级任务；参数：列表响应；返回值：任务阶段、安全错误码及Unix秒更新时间，不表示真实额度已送达。 */
-export interface OtaJob {job_id:string;machine_id:number;client_id:string;seq:number;state:string;error:string|null;updated_at:number}
+export interface OtaJob {job_id:string;machine_id:number;client_id:string;seq:number;state:string;error:string|null;updated_at:number;success_reported_at?:number|null}
 /** 功能：描述管理员升级列表；参数：管理员列表接口响应；返回值：已验签发布、任务及设备能力。 */
 export interface OtaList {ok:boolean;releases:OtaRelease[];jobs:OtaJob[];capabilities:OtaCapability[]}
 /** 功能：描述批量创建的逐设备结果；参数：管理员任务接口响应；返回值：成功任务或单设备安全错误码。 */
@@ -29,3 +31,4 @@ export interface OtaCreateResponse {ok:boolean;results:{machine_id:number;job?:O
 
 /** 功能：设备人工资料及人员关联；参数：服务端设备资料；返回值：资产信息和关联用户编号。 */
 export interface DeviceProfile {machine_id:number;asset_code:string|null;name:string|null;note:string|null;user_ids:number[]}
+

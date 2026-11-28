@@ -23,6 +23,12 @@ export function projectQuota<T extends QuotaEntity>(item:T,now:number):T {
 export function finite(value:unknown):number|null{return typeof value==='number'&&Number.isFinite(value)?value:null;}
 /** 功能：按实际周期和服务端时间计算在线；参数：设备、服务端秒；返回值：布尔值。 */
 export function online(machine:Machine,now:number):boolean{return machine.last_ok_at!==null&&now>=machine.last_ok_at&&now-machine.last_ok_at<=machine.online_window_sec;}
+/** 功能：判断设备是否属于近七天离线列表；参数：设备及当前Unix秒数；返回值：当前离线且最近成功上报在七天内含边界。 */
+export function recentOffline(machine:Machine,now:number):boolean{
+ const last=machine.last_ok_at;
+ // 无成功记录或未来时间不代表近期离线；展示过滤不清理设备与历史数据。
+ return typeof last==='number'&&Number.isFinite(last)&&last<=now&&now-last<=7*86400&&!online(machine,now);
+}
 /** 功能：读取主窗口，不把未知当零；参数：item；返回值：窗口或undefined。 */
 export function primary(item:QuotaEntity):QuotaWindow|undefined{return item.windows.find(w=>w.kind==='primary')??item.windows[0];}
 /** 功能：读取剩余比例；参数：item；返回值：0至100或null。 */

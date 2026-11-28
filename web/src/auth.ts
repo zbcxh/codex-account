@@ -3,7 +3,7 @@ import {defineStore} from 'pinia';
 import {request} from './api';
 
 /** 功能：描述登录人员；参数：服务端安全用户信息；返回值：不含凭据的身份与直接权限。 */
-export interface SessionUser {id:number;username:string;name:string;enabled:boolean;is_admin:boolean;is_system?:boolean;wecom_userid:string|null;permissions:string[]}
+export interface SessionUser {id:number;username:string;name:string;enabled:boolean;is_admin:boolean;is_system?:boolean;wecom_userid:string|null;permissions:string[];linked_device_id?:number|null;device_ids?:number[];device_list?:{machine_id:number;label:string}[]}
 /** 功能：描述可分配权限；参数：服务端固定权限；返回值：键和中文标签。 */
 export interface Permission {key:string;label:string}
 /** 功能：描述固定系统菜单；参数：服务端菜单配置；返回值：安全导航元数据。 */

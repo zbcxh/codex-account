@@ -14,8 +14,9 @@ export function otaEligibility(machine:Pick<Machine,'machine_id'|'client_id'>,ca
  return '';
 }
 
-/** 功能：区分本地安装检查与真实正常上报；参数：任务及设备当前在线状态；返回值：中文阶段，不凭在线状态推断升级成功送达。 */
-export function otaStatus(job:Pick<OtaJob,'state'>,isOnline:boolean):string{
+/** 功能：区分本地检查与服务端核实的新版本上报；参数：任务及设备当前在线状态；返回值：中文阶段，成功由success_reported_at的Unix秒证据判定，不凭在线推断。 */
+export function otaStatus(job:Pick<OtaJob,'state'|'success_reported_at'>,isOnline:boolean):string{
+ if(job.state==='installed'&&Number.isFinite(job.success_reported_at)&&Number(job.success_reported_at)>0)return '升级成功';
  if(job.state==='pending')return isOnline?'等待客户端领取':'等待连接';
  const labels:Record<string,string>={downloaded:'已下载',verified:'已验签',waiting_exit:'等待采集器安全退出',replaced:'已替换，等待本地检查',checking:'正在执行本地检查',installed:'已安装／本地检查通过，等待正常上报',failed:'升级失败',rolled_back:'已回滚'};
  return labels[job.state]||`未知阶段（${job.state}）`;

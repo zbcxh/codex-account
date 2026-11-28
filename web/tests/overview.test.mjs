@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {overviewScope} from '../src/overview.ts';
+import {overviewScope,topologyMachines,capacityDeviceText} from '../src/overview.ts';
+
+/** 功能：验证账号容量提示区分状态，离线只显示两个名称；参数：无；返回值：无。 */
+test('容量提示在线离线分列，离线超过两台省略但保留总数',()=>{
+ const rows=[{label:'在线甲',stale:'green'},...['离线甲','离线乙','离线丙'].map(label=>({label,stale:'grey'}))];
+ const text=capacityDeviceText(rows);
+ assert.ok(text.includes('在线设备（1台）：在线甲'));assert.ok(text.includes('离线设备（3台）：离线甲、离线乙 等 3 台'));assert.ok(!text.includes('离线丙'));
+ assert.equal(capacityDeviceText([]),'在线设备（0台）：无\n离线设备（0台）：无');assert.equal(rows.length,4);
+});
+
+/** 功能：验证拓扑只接受近七天成功采集的已授权设备；参数：无；返回值：无。 */
+test('拓扑七天边界排除未知未来与长期未采集设备',()=>{
+ const now=2000000,rows=[{id:1,last_ok_at:now},{id:2,last_ok_at:now-7*86400},{id:3,last_ok_at:now-7*86400-1},{id:4,last_ok_at:null},{id:5,last_ok_at:now+1}];
+ assert.deepEqual(topologyMachines(rows,now).map(row=>row.id),[1,2]);assert.equal(rows.length,5);
+});
 
 test('概览按可见账号池筛选设备，设备关联不补入无权账号',()=>{
  const accounts=[{account_id:'public',pool:'public'},{account_id:'mine',pool:'private'}];
