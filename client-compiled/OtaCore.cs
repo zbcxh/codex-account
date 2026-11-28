@@ -133,11 +133,11 @@ public static class OtaCore
 /// <summary>固定任务的 COM 边界，不修改现有采集任务。参数：私有根和固定任务名称。返回：快照或运行结果。</summary>
 public static class OtaTasks
 {
-    /// <summary>读取已核验任务是否正在运行。参数：任务名与设备根。返回：实际运行标记。</summary>
-    public static bool IsRunning(string name, string root)
+    /// <summary>读取已核验任务是否正在运行。参数：任务名、设备根及是否独立升级器，缺省为采集器。返回：实际运行标记。</summary>
+    public static bool IsRunning(string name, string root, bool updater = false)
     {
         object service = null, folder = null, task = null;
-        try { service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")); Call(service, "Connect", BindingFlags.InvokeMethod); folder = Call(service, "GetFolder", BindingFlags.InvokeMethod, "\\"); task = Call(folder, "GetTask", BindingFlags.InvokeMethod, name); Validate(root, (string)Call(task, "Xml", BindingFlags.GetProperty), false); return Convert.ToInt32(Call(task, "State", BindingFlags.GetProperty)) == 4; }
+        try { service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")); Call(service, "Connect", BindingFlags.InvokeMethod); folder = Call(service, "GetFolder", BindingFlags.InvokeMethod, "\\"); task = Call(folder, "GetTask", BindingFlags.InvokeMethod, name); Validate(root, (string)Call(task, "Xml", BindingFlags.GetProperty), updater); return Convert.ToInt32(Call(task, "State", BindingFlags.GetProperty)) == 4; }
         finally { foreach (object obj in new[] { task, folder, service }) if (obj != null && Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj); }
     }
     /// <summary>调用 COM。参数：对象、成员、类型及参数。返回：结果。</summary>
@@ -155,7 +155,7 @@ public static class OtaTasks
             return xml;
         } finally { foreach (object obj in new[] { running, task, folder, service }) if (obj != null && Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj); }
     }
-    /// <summary>检查任务唯一动作与同用户身份。参数：根、XML、是否升级器。返回：无。</summary>
+    /// <summary>检查任务唯一动作与同用户身份，兼容调度服务省略默认最低权限。参数：根、XML、是否升级器。返回：无。</summary>
     public static void Validate(string root, string xml, bool updater)
     {
         var doc = WindowsQuotaTaskStore.Parse(xml); var nodes = doc.SelectNodes("/*[local-name()='Task']/*[local-name()='Actions']/*");
@@ -164,7 +164,8 @@ public static class OtaTasks
         var user = principals[0].SelectSingleNode("*[local-name()='UserId']"); var logon = principals[0].SelectSingleNode("*[local-name()='LogonType']");
         var actions = doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Actions']"); var principalId = principals[0].Attributes["id"];
         var context = actions == null ? null : actions.Attributes["Context"]; var level = principals[0].SelectSingleNode("*[local-name()='RunLevel']");
-        if (principalId == null || context == null || principalId.Value != context.Value || (updater && (level == null || level.InnerText != "LeastPrivilege"))) throw new InvalidOperationException("ota_task_identity");
+        // RunLevel 缺省采用 Windows 最低权限；显式高权限或未知值仍拒绝，避免扩大升级器权限。
+        if (principalId == null || context == null || principalId.Value != context.Value || (updater && level != null && level.InnerText != "LeastPrivilege")) throw new InvalidOperationException("ota_task_identity");
         if (nodes.Count != 1 || nodes[0].LocalName != "Exec" || user == null || user.InnerText != WindowsIdentity.GetCurrent().User.Value || logon == null || (logon.InnerText != "S4U" && logon.InnerText != "InteractiveToken")) throw new InvalidOperationException("ota_task_identity");
         var command = nodes[0].SelectSingleNode("*[local-name()='Command']"); var arg = nodes[0].SelectSingleNode("*[local-name()='Arguments']");
         if (command == null || !String.Equals(command.InnerText, OtaCore.PathIn(root, updater ? "bin/CodexQuotaUpdater.exe" : "bin/CodexQuotaCollector.exe"), StringComparison.OrdinalIgnoreCase) || arg == null || (updater ? arg.InnerText != "--apply" : arg.InnerText != "--run" && arg.InnerText != "--resident")) throw new InvalidOperationException("ota_task_action");

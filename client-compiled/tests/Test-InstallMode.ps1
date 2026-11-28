@@ -47,9 +47,9 @@ foreach($target in @('Single','Resident')){
     $script:events.Clear();$result=Invoke-InstallModeFlow -Mode $target -Paired $true -PreviousMode $old -WasEnabled $false -Paused $false -ConfirmSwitch {$false} -Prepare $prepare -Apply $apply
     if($result -ne 'Cancelled' -or $script:events.Count){throw '取消仍有写入'};$count++
     $script:events.Clear();$result=Invoke-InstallModeFlow -Mode $target -Paired $true -PreviousMode $old -WasEnabled $false -Paused $false -ConfirmSwitch {$true} -Prepare $prepare -Apply $apply
-    if($script:events.Count -ne 1 -or $script:events[0] -ne ('apply-'+$target+'-start-False')){throw '已禁用任务被准备或启动'};$count++
+    if($script:events.Count -ne 1 -or $script:events[0] -ne ('apply-'+$target+'-start-True')){throw '安装后禁用任务未请求启动'};$count++
     $script:events.Clear()
-    if($target -eq 'Single'){$rejected=$false;try{Invoke-InstallModeFlow -Mode $target -Paired $true -PreviousMode $old -WasEnabled $true -Paused $true -ConfirmSwitch {$true} -Prepare $prepare -Apply $apply|Out-Null}catch{$rejected=$true};if(-not $rejected -or $script:events.Count){throw '暂停转换单轮未拒绝'}}
-    else{Invoke-InstallModeFlow -Mode $target -Paired $true -PreviousMode $old -WasEnabled $true -Paused $true -ConfirmSwitch {$true} -Prepare $prepare -Apply $apply|Out-Null;if($script:events[0] -ne ('apply-'+$target+'-start-False')){throw '暂停设备被启动'}};$count++
+    Invoke-InstallModeFlow -Mode $target -Paired $true -PreviousMode $old -WasEnabled $false -Paused $true -ConfirmSwitch {$true} -Prepare $prepare -Apply $apply|Out-Null
+    if($script:events.Count -ne 1 -or $script:events[0] -ne ('apply-'+$target+'-start-True')){throw '安装后暂停禁用任务未请求恢复'};$count++
 }
 Write-Output ('模式编排累计隔离断言='+$count)

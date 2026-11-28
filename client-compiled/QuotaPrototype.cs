@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -8,11 +8,52 @@ using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Threading;
+
+/// <summary>保存只读 RPC 失败的安全日志摘要，保留原有 rpc_error 状态码。参数：请求方法和 RPC 错误对象。返回：可传播的异常。</summary>
+internal sealed class QuotaRpcException : InvalidOperationException
+{
+    internal string LogDetails { get; private set; }
+    internal bool IsProtocolError { get; private set; }
+
+    /// <summary>提取整数错误码、识别固定协议错误并归纳脱敏消息。参数：请求方法和 RPC 错误对象。返回：包含脱敏诊断的异常。</summary>
+    internal QuotaRpcException(string method, object error) : base("rpc_error")
+    {
+        var fields = error as Dictionary<string, object>;
+        object code = null, message = null;
+        if (fields != null) { fields.TryGetValue("code", out code); fields.TryGetValue("message", out message); }
+        string safeCode = code is int || code is long ? Convert.ToString(code, CultureInfo.InvariantCulture) : "unknown";
+        // 标准解析、请求、方法和参数错误通常需要修复客户端协议，不能持续冷启动重试。
+        IsProtocolError = safeCode == "-32700" || safeCode == "-32600" || safeCode == "-32601" || safeCode == "-32602";
+        LogDetails = "rpc_method=" + method + " rpc_code=" + safeCode + " rpc_message=\"" + SafeMessage(message as string) + "\"";
+    }
+
+    /// <summary>将上游自由文本转换为固定诊断短语。参数：上游错误消息。返回：可安全写入单行日志的摘要。</summary>
+    private static string SafeMessage(string message)
+    {
+        if (String.IsNullOrEmpty(message)) return "[unavailable]";
+        // 自由文本可能含令牌、请求体或账号信息，仅识别有界前缀并输出固定短语。
+        string prefix = message.Substring(0, Math.Min(message.Length, 256)).TrimStart();
+        string summary = "[redacted]";
+        foreach (string phrase in new[] { "Failed to fetch rate limits", "Not authenticated", "Unauthorized", "Forbidden", "Invalid params", "Method not found", "Internal error", "Request timed out", "Connection refused" })
+        {
+            if (!prefix.StartsWith(phrase, StringComparison.OrdinalIgnoreCase)) continue;
+            summary = phrase;
+            prefix = prefix.Substring(phrase.Length).TrimStart(':', ' ');
+            break;
+        }
+        // 只保留明确标识的三位 HTTP 错误状态，不从地址、账号或请求内容猜测状态码。
+        var status = Regex.Match(prefix, @"\A(?:HTTP(?: status)?[ :]+|unexpected status[ :]+)([45][0-9]{2})(?![0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!status.Success) return summary;
+        string http = "HTTP " + status.Groups[1].Value;
+        return summary == "[redacted]" ? http : summary + " (" + http + ")";
+    }
+}
 
 /// <summary>约束本轮临时进程树的优先级与生命周期。参数：无。返回：可释放的独立 Job Object。</summary>
 internal sealed class TemporaryProcessTree : IDisposable
@@ -174,9 +215,107 @@ public static class QuotaPrototype
         return Obj("used_percent", used, "window_minutes", (long)minutes, "resets_at", reset);
     }
 
-    /// <summary>仅在查询前后身份与额度账号三方一致时构造现有上报格式。</summary>
-    /// <param name="before">查询前身份。</param><param name="limits">额度响应。</param><param name="after">查询后身份。</param><param name="version">官方 CLI 版本。</param><returns>不含邮箱或凭据的上报对象，尚未发送。</returns>
-    public static Dictionary<string, object> Normalize(object before, object limits, object after, string version)
+    /// <summary>转换可选官方重置卡信息，不影响主额度采集。</summary>
+    /// <param name="value">官方重置卡摘要。</param><param name="accountId">已核验账号。</param><returns>仅含摘要及脱敏卡片标识的对象；不支持或异常时为空。</returns>
+    private static object ResetCards(object value, string accountId)
+    {
+        if (value == null) return null;
+        try {
+            double count = Number(Field(value, "availableCount"));
+            if (count < 0 || count > 1000000 || count != Math.Floor(count)) return null;
+            object[] result = null;
+            var raw = Field(value, "credits") as object[];
+            if (raw != null) {
+                var cards = new List<object>(); var ids = new HashSet<string>();
+                // 官方可只返回部分明细，余额始终取availableCount；限制详情规模避免撑大可靠队列。
+                foreach (object card in raw) {
+                    if (cards.Count >= 64) break;
+                    string id = Text(card, "id");
+                    if (String.IsNullOrEmpty(id) || id.Length > 512 || !ids.Add(id)) throw new InvalidOperationException("invalid_reset_card");
+                    double granted = Number(Field(card, "grantedAt"));
+                    if (granted < 0 || granted > 253402300799L || granted != Math.Floor(granted)) throw new InvalidOperationException("invalid_reset_card");
+                    object expires = null;
+                    if (Field(card, "expiresAt") != null) {
+                        double timestamp = Number(Field(card, "expiresAt"));
+                        if (timestamp < granted || timestamp > 253402300799L || timestamp != Math.Floor(timestamp)) throw new InvalidOperationException("invalid_reset_card");
+                        expires = (long)timestamp;
+                    }
+                    string status = Text(card, "status"), title = Text(card, "title");
+                    if (status != "available" && status != "redeeming" && status != "redeemed") status = "unknown";
+                    if (title != null && title.Length > 128) title = title.Substring(0, 128);
+                    string hashed;
+                    // 服务端不需要可兑换的原始标识，按账号加盐哈希后仅用于观察记录去重。
+                    using (var sha = SHA256.Create()) hashed = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(accountId + ":" + id))).Replace("-", "").ToLowerInvariant();
+                    cards.Add(Obj("card_id", hashed, "status", status, "granted_at", (long)granted, "expires_at", expires, "title", title));
+                }
+                result = cards.ToArray();
+            }
+            return Obj("available_count", (long)count, "credits", result);
+        } catch (InvalidOperationException) { return null; }
+    }
+
+    /// <summary>读取有界可空监控字符串，不把其他类型转成文本。</summary>
+    /// <param name="value">字段值。</param><param name="max">长度上限。</param><returns>字符串或空值。</returns>
+    private static string MonitorText(object value, int max) { string text = value as string; return text == null ? null : text.Substring(0, Math.Min(text.Length, max)); }
+    /// <summary>读取可空监控布尔值。</summary><param name="value">字段值。</param><returns>布尔值或空值。</returns>
+    private static object MonitorBool(object value) { return value is bool ? value : null; }
+    /// <summary>读取可空有限监控数值。</summary><param name="value">字段值。</param><param name="min">最小值。</param><param name="max">最大值。</param><param name="integer">是否要求整数。</param><returns>数值或空值。</returns>
+    private static object MonitorNumber(object value, double min, double max, bool integer) {
+        try { double n = Number(value); if (n < min || n > max || (integer && n != Math.Floor(n))) return null; return integer ? (object)(long)n : n; }
+        catch (InvalidOperationException) { return null; }
+    }
+    /// <summary>提取可空额度窗口监控副本，保留未知周期。</summary><param name="value">窗口。</param><returns>白名单对象或空值。</returns>
+    private static object MonitorWindow(object value) {
+        if (value == null) return null;
+        return Obj("used_percent", MonitorNumber(Field(value,"usedPercent"),0,1000,false),"window_minutes",MonitorNumber(Field(value,"windowDurationMins"),0,525600,true),"resets_at",MonitorNumber(Field(value,"resetsAt"),0,253402300799L,true));
+    }
+    /// <summary>保留大整数活动计数为十进制文本，避免JavaScript精度丢失。</summary><param name="value">可空计数。</param><returns>非负整数文本或空值。</returns>
+    private static string MonitorCounter(object value) {
+        if (!(value is int || value is long || value is decimal || value is double)) return null;
+        try { decimal n = Convert.ToDecimal(value, CultureInfo.InvariantCulture); return n >= 0 && n <= Int64.MaxValue && n == Math.Floor(n) ? n.ToString("0", CultureInfo.InvariantCulture) : null; }
+        catch (OverflowException) { return null; }
+    }
+    /// <summary>从只读响应提取账号监控信息，不发起模型调用。</summary>
+    /// <param name="account">已核验身份响应。</param><param name="limits">额度响应。</param><param name="usage">可选账号活动汇总。</param><returns>不含凭据及会话内容的白名单监控对象。</returns>
+    private static object MonitorInfo(object account, object limits, object usage) {
+        var buckets = new List<object>();
+        var map = Field(limits,"rateLimitsByLimitId") as Dictionary<string,object>;
+        if (map == null) { map = new Dictionary<string,object>(); object single = Field(limits,"rateLimits"); if (single != null) map.Add("codex",single); }
+        // 仅提取公开协议中的监控字段；限制64个桶，不能将未知扩展字段或凭据透传到服务器。
+        foreach (var pair in map) {
+            if (buckets.Count >= 64) break;
+            if (String.IsNullOrEmpty(pair.Key) || pair.Key.Length > 128) continue;
+            object b = pair.Value, credit = Field(b,"credits"), individual = Field(b,"individualLimit");
+            buckets.Add(Obj("key",pair.Key,"limit_id",MonitorText(Field(b,"limitId"),128),"limit_name",MonitorText(Field(b,"limitName"),128),"normal_model_slug",MonitorText(Field(b,"normalModelSlug"),128),"plan_type",MonitorText(Field(b,"planType"),128),
+                "primary",MonitorWindow(Field(b,"primary")),"secondary",MonitorWindow(Field(b,"secondary")),
+                "credits",credit == null ? null : Obj("has_credits",MonitorBool(Field(credit,"hasCredits")),"unlimited",MonitorBool(Field(credit,"unlimited")),"balance",MonitorText(Field(credit,"balance"),64)),
+                "individual_limit",individual == null ? null : Obj("limit",MonitorText(Field(individual,"limit"),64),"used",MonitorText(Field(individual,"used"),64),"remaining_percent",MonitorNumber(Field(individual,"remainingPercent"),-1000,1000,false),"resets_at",MonitorNumber(Field(individual,"resetsAt"),0,253402300799L,true)),
+                "spend_control_reached",MonitorBool(Field(b,"spendControlReached")),"rate_limit_reached_type",MonitorText(Field(b,"rateLimitReachedType"),128)));
+        }
+        string origin = null; Uri uri;
+        // 路由只保留无凭据的源站地址，丢弃路径、查询和片段，绝不据此发起额外请求。
+        if (Uri.TryCreate(Text(account,"workspaceRouting","backendOrigin"),UriKind.Absolute,out uri) && (uri.Scheme == "https" || uri.Scheme == "http") && uri.UserInfo.Length == 0) origin = uri.GetLeftPart(UriPartial.Authority);
+        object summary = Field(usage,"summary");
+        object[] daily = Field(usage,"dailyUsageBuckets") as object[], dailyResult = null;
+        if (daily != null) {
+            var days = new List<object>();
+            // 活动只保留最多366个自然日及计数，不读取任何thread或消息正文。
+            foreach (object day in daily) {
+                if (days.Count >= 366) break;
+                string start = Text(day,"startDate"); DateTime parsed;
+                if (start != null && DateTime.TryParseExact(start,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out parsed)) days.Add(Obj("start_date",start,"tokens",MonitorCounter(Field(day,"tokens"))));
+            }
+            dailyResult = days.ToArray();
+        }
+        object activity = summary == null ? null : Obj("lifetime_tokens",MonitorCounter(Field(summary,"lifetimeTokens")),"peak_daily_tokens",MonitorCounter(Field(summary,"peakDailyTokens")),"longest_running_turn_sec",MonitorCounter(Field(summary,"longestRunningTurnSec")),"current_streak_days",MonitorCounter(Field(summary,"currentStreakDays")),"longest_streak_days",MonitorCounter(Field(summary,"longestStreakDays")));
+        return Obj("auth_type",MonitorText(Field(account,"account","type"),128),"email",MonitorText(Field(account,"account","email"),320),"user_id",MonitorText(Field(account,"userId"),128),"workspace_name",MonitorText(Field(account,"account","workspaceName"),256),"requires_openai_auth",MonitorBool(Field(account,"requiresOpenaiAuth")),
+            "backend_origin",origin,"routing_region",MonitorText(Field(account,"workspaceRouting","accountRoutingOverride"),128),"ordinary_usage_allowed",MonitorBool(Field(limits,"ordinaryUsageAllowed")),"buckets",buckets.ToArray(),"bucket_count",map.Count,"truncated",buckets.Count < map.Count,
+            "usage_summary",activity,"daily_usage_buckets",dailyResult,"usage_truncated",daily != null && dailyResult.Length < daily.Length);
+    }
+
+    /// <summary>仅在查询前后身份与额度账号三方一致时构造额度、重置卡和账号监控上报。</summary>
+    /// <param name="before">查询前身份。</param><param name="limits">额度响应。</param><param name="after">查询后身份。</param><param name="version">官方 CLI 版本。</param><param name="usage">可选账号活动汇总，不含会话内容。</param><returns>包含已授权账号监控邮箱、不含认证凭据及会话正文的上报对象，尚未发送。</returns>
+    public static Dictionary<string, object> Normalize(object before, object limits, object after, string version, object usage = null)
     {
         string id = Text(before, "workspaceRouting", "chatgptAccountId");
         Guid parsed;
@@ -199,7 +338,8 @@ public static class QuotaPrototype
             "account_id", id, "user_id", null, "plan_type", Field(before, "account", "planType"), "cli_version", version,
             "originator", "codex_quota_app_server", "primary", Window(Field(limit, "primary"), true),
             "secondary", Window(Field(limit, "secondary"), false), "credits", credits,
-            "hit_limit", Field(limit, "rateLimitReachedType"), "source_seq", null, "last_session_mtime", null);
+            "hit_limit", Field(limit, "rateLimitReachedType"), "source_seq", null, "last_session_mtime", null,
+            "reset_cards", ResetCards(Field(limits, "rateLimitResetCredits"), id), "account_monitor", MonitorInfo(before, limits, usage));
         // 原型不落队列；同一对象的事件 ID 在内存中生成一次，未来可交给可靠队列复用。
         using (var sha = SHA256.Create()) report.Add("event_id", BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Json.Serialize(report)))).Replace("-", "").ToLowerInvariant());
         return report;
@@ -254,10 +394,10 @@ public static class QuotaPrototype
     }
 
     /// <summary>读取匹配编号的只读 RPC 响应，限制消息长度和总等待时间。</summary>
-    /// <param name="process">本次子进程。</param><param name="pending">跨消息保留的有界字符缓冲。</param><param name="clock">本轮总计时。</param><param name="timeout">总时限毫秒数。</param><param name="method">允许的只读方法。</param><param name="id">请求编号。</param><param name="parameters">请求参数。</param><returns>匹配的结果对象。</returns>
-    private static object Rpc(Process process, StringBuilder pending, Stopwatch clock, int timeout, string method, int id, object parameters)
+    /// <param name="process">本次子进程。</param><param name="pending">跨消息保留的有界字符缓冲。</param><param name="clock">本轮总计时。</param><param name="timeout">总时限毫秒数。</param><param name="method">允许的只读方法。</param><param name="id">请求编号。</param><param name="parameters">请求参数。</param><param name="optional">可选只读接口的RPC错误是否降级未知。</param><returns>匹配的结果对象。</returns>
+    private static object Rpc(Process process, StringBuilder pending, Stopwatch clock, int timeout, string method, int id, object parameters, bool optional = false)
     {
-        if (method != "initialize" && method != "account/read" && method != "account/rateLimits/read") throw new InvalidOperationException("non_readonly_method");
+        if (method != "initialize" && method != "account/read" && method != "account/rateLimits/read" && method != "account/usage/read") throw new InvalidOperationException("non_readonly_method");
         string message = Json.Serialize(Obj("id", id, "method", method, "params", parameters));
         process.StandardInput.WriteLine(message);
         process.StandardInput.Flush();
@@ -276,7 +416,8 @@ public static class QuotaPrototype
                 object response = Json.DeserializeObject(line);
                 object responseId = Field(response, "id");
                 if (responseId == null || Number(responseId) != id) continue;
-                if (Field(response, "error") != null) throw new InvalidOperationException("rpc_error");
+                object error = Field(response, "error");
+                if (error != null) { if (optional) return null; throw new QuotaRpcException(method, error); }
                 return Field(response, "result");
             }
             // 先限制内存，再继续读取；错误流由独立固定缓冲任务排空，避免互相阻塞。
@@ -314,8 +455,9 @@ public static class QuotaPrototype
                 process.StandardInput.WriteLine("{\"method\":\"initialized\",\"params\":{}}"); process.StandardInput.Flush();
                 object before = Rpc(process, pending, clock, timeout, "account/read", 2, Obj("refreshToken", false));
                 object limits = Rpc(process, pending, clock, timeout, "account/rateLimits/read", 3, Obj());
-                object after = Rpc(process, pending, clock, timeout, "account/read", 4, Obj("refreshToken", false));
-                var report = Normalize(before, limits, after, Text(init, "userAgent"));
+                object usage = Rpc(process, pending, clock, timeout, "account/usage/read", 4, Obj(), true);
+                object after = Rpc(process, pending, clock, timeout, "account/read", 5, Obj("refreshToken", false));
+                var report = Normalize(before, limits, after, Text(init, "userAgent"), usage);
                 process.Refresh();
                 return Obj("report", report, "query_ms", clock.ElapsedMilliseconds,
                     "appserver_peak_mib", Math.Round(process.PeakWorkingSet64 / 1048576.0, 2), "appserver_cpu_ms", process.TotalProcessorTime.TotalMilliseconds);

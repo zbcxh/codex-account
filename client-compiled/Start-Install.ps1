@@ -53,10 +53,6 @@ try {
     if(-not (Test-Path -LiteralPath $candidate -PathType Leaf)){$candidate=Join-Path $packageDirectory 'CodexQuotaCollector.exe'}
     if(-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or -not (Test-Path -LiteralPath $modeInstaller -PathType Leaf)){throw '缺少模式安装依赖，请完整解压安装包。'}
     [void][Reflection.Assembly]::LoadFrom($candidate)
-    Write-Host '请选择运行模式：1. 单轮模式（默认，每次采集后退出）；2. 常驻模式（复用官方进程）。'
-    $mode=$null
-    # 输入错误时只重新询问，不执行安装或静默回退。
-    while(-not $mode){try{$mode=Resolve-InstallMode (Read-Host '输入1或2，直接回车选择单轮')}catch{Write-Host $_.Exception.Message -ForegroundColor Yellow}}
     $root=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'CodexQuota'))
     $paired=(Test-Path -LiteralPath (Join-Path $root 'token.bin')) -or (Test-Path -LiteralPath (Join-Path $root 'token.lm.bin'))
     $options=@{}
@@ -74,8 +70,18 @@ try {
         $enabled=$doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']")
         $wasEnabled=-not $enabled -or $enabled.InnerText -ne 'false'
     }
+    Write-Host '请选择运行模式：1. 单轮模式（每次采集后退出）；2. 常驻模式（复用官方进程）。'
+    $mode=$null
+    # 已配对设备回车沿用原模式，避免升级时意外从常驻降为单轮；显式跨模式仍走确认。
+    while(-not $mode){
+        try{
+            $prompt=if($paired){'输入1或2，直接回车沿用原模式 '+$previousMode}else{'输入1或2，直接回车选择单轮'}
+            $choice=Read-Host $prompt
+            $mode=if($paired -and [string]::IsNullOrWhiteSpace($choice)){$previousMode}else{Resolve-InstallMode $choice}
+        }catch{Write-Host $_.Exception.Message -ForegroundColor Yellow}
+    }
     if(-not $paired) {
-        Write-Host '首次安装：请输入服务器地址、设备名称，随后在隐藏输入处填写页面生成的配对码。'
+        Write-Host '首次安装：请输入服务器地址、设备名称，随后在配对窗口粘贴页面生成的配对码。'
         $options.Server=(Read-Host '服务器HTTP/HTTPS地址').Trim()
         if([string]::IsNullOrWhiteSpace($options.Server)){throw '服务器地址不能为空。'}
         $label=(Read-Host '设备显示名称（回车使用电脑名称）').Trim()
@@ -89,10 +95,10 @@ try {
     } -Prepare {& $installer @options -ExecutablePath $candidate -PrepareOnly;if(-not $?){throw '新设备准备失败。'}} -Apply {
         param($selectedMode,$start)
         $expected=if($paired){$xml}else{$null}
-        & $modeInstaller -ExecutablePath $candidate -Mode $selectedMode -Apply -Start:$start -ExpectedTaskXml $expected
+        & $modeInstaller -ExecutablePath $candidate -Mode $selectedMode -Apply -Start:$start -ResumeAfterInstall -ExpectedTaskXml $expected -BundledOtaDirectory $packageDirectory
         if(-not $?){throw '模式应用失败，请保留配置和凭据。'}
     }
-    if($outcome -eq 'Cancelled'){Write-Host '已取消，未修改程序、配置或任务。'}else{Write-Host ('安装模式 '+$mode+' 已应用；原禁用或暂停设备保持停止。任务请求启动不等于额度送达，请查看面板核实。')}
+    if($outcome -eq 'Cancelled'){Write-Host '已取消，未修改程序、配置或任务。'}else{Write-Host ('安装模式 '+$mode+' 及正式OTA支持已应用；已启用采集任务并请求启动，原暂停状态已恢复。任务请求启动不等于额度送达，请查看面板核实。')}
     Write-Host '关闭本窗口后可删除ZIP和解压目录。'
     [void](Read-Host '按Enter关闭窗口')
     exit 0

@@ -179,27 +179,16 @@ try {
         $cfg['server_url']=$Server.TrimEnd('/');$cfg['label']=$Label;$cfg['hostname']=$env:COMPUTERNAME;$cfg['task_name']=$taskName
         # 配对前保存本机新UUID；响应丢失后仍可用同码同身份安全重试。
         [QuotaClient]::Atomic($root,$configPath,$json.Serialize($cfg))
-        $secure=Read-Host '网页生成的设备配对码（不是 bootstrap 管理口令）' -AsSecureString
-        $pointer=[Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($secure)
-        try {$pairCode=[Runtime.InteropServices.Marshal]::PtrToStringUni($pointer)} finally {[Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($pointer)}
-        $request=[Net.HttpWebRequest]::Create($pairUri)
-        $request.Method='POST';$request.ContentType='application/json; charset=utf-8';$request.AllowAutoRedirect=$false
-        $request.Timeout=20000;$request.ReadWriteTimeout=20000
-        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-        $request.Headers['x-quota-bootstrap']=$pairCode
-        $bytes=[Text.Encoding]::UTF8.GetBytes($json.Serialize(@{client_id=$cfg['client_id'];hostname=$cfg['hostname'];label=$cfg['label']}))
-        $request.ContentLength=$bytes.Length
-        $stream=$request.GetRequestStream();try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
-        $response=$request.GetResponse()
-        try {
-            $reader=New-Object IO.StreamReader($response.GetResponseStream(),[Text.Encoding]::UTF8)
-            try {$chars=New-Object char[] 65537;$count=0;while($count -lt $chars.Length -and ($got=$reader.Read($chars,$count,$chars.Length-$count)) -gt 0){$count+=$got};if($count -gt 65536){throw '配对响应过大。'};$reply=$json.DeserializeObject((-join $chars[0..($count-1)]))}finally{$reader.Dispose()}
-            if([int]$response.StatusCode -ne 200 -or -not $reply['token'] -or [string]$reply['token'] -notmatch '^[a-f0-9]{48}$'){throw '配对响应无效，停止。'}
-        }finally{$response.Dispose();$pairCode=$null}
-        $plain=[Text.Encoding]::UTF8.GetBytes([string]$reply['token'])
+        . (Join-Path $PSScriptRoot 'Install-Pairing.Core.ps1')
+        $payload=$json.Serialize(@{client_id=$cfg['client_id'];hostname=$cfg['hostname'];label=$cfg['label']})
+        $pairedToken=Show-InstallPairingDialog -Submit {
+            param($code)
+            Invoke-InstallPairingRequest -Uri $pairUri -Code $code -Payload $payload
+        }
+        $plain=[Text.Encoding]::UTF8.GetBytes($pairedToken)
         Write-InstallToken 'token.bin' ([Security.Cryptography.ProtectedData]::Protect($plain,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser))
         Write-InstallToken 'token.lm.bin' ([Security.Cryptography.ProtectedData]::Protect($plain,$null,[Security.Cryptography.DataProtectionScope]::LocalMachine))
-        [Array]::Clear($plain,0,$plain.Length);$reply=$null
+        [Array]::Clear($plain,0,$plain.Length);$pairedToken=$null
     }
     $bin=Join-Path $root 'bin';[void][IO.Directory]::CreateDirectory($bin)
     $target=Join-Path $bin 'CodexQuotaCollector.exe'

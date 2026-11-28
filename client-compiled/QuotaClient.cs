@@ -345,7 +345,7 @@ public static class QuotaClient
         catch { ack["error"] = "migration_validation_failed"; }
         return ack;
     }
-    /// <summary>写入无凭据的本机轮转日志，日志故障不覆盖主流程结果。</summary><param name="root">状态目录。</param><param name="code">固定状态代码。</param><returns>无。</returns>
+    /// <summary>写入无凭据的本机轮转日志，日志故障不覆盖主流程结果。</summary><param name="root">状态目录。</param><param name="code">固定状态代码及可选的脱敏摘要。</param><returns>无。</returns>
     internal static void Log(string root, string code)
     {
         try
@@ -537,7 +537,13 @@ public static class QuotaClient
         catch (Exception error)
         {
             string code = error is InvalidOperationException && Regex.IsMatch(error.Message, "^[a-z_]+$") ? error.Message : "collector_failed";
-            if (executionStarted && (run || resident) && Directory.Exists(root)) { try { Fence(root, root); CheckPrivate(root); Log(root, "error_" + code); } catch { } }
+            if (executionStarted && (run || resident) && Directory.Exists(root)) {
+                try {
+                    Fence(root, root); CheckPrivate(root);
+                    var rpc = error as QuotaRpcException;
+                    Log(root, "error_" + code + (rpc == null ? "" : " " + rpc.LogDetails));
+                } catch { }
+            }
             Console.Error.WriteLine(Json.Serialize(QuotaPrototype.Obj("ok", false, "error", code))); return 1;
         }
     }

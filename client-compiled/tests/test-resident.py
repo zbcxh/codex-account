@@ -78,6 +78,21 @@ with tempfile.TemporaryDirectory(prefix='quota-resident-fixture-') as directory:
         assert saved['client_id'] == config['client_id'] and saved['unknown'] == config['unknown']
         assert saved['server_url'] == config['server_url'] and saved['reporting_interval_minutes'] == 20
         assert tokens == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob('token*.bin')}
+        # 使用历史 RPC 暂停标记启动，验证无须 resume 即可低频重试并恢复真实的合成 HTTP 上报。
+        pause = root/'resident.paused.json'
+        pause.write_text('{"reason":"rpc_error","consecutive_failures":3}', encoding='utf-8')
+        before_recovery = len(reports)
+        recovered = run(build/'ResidentTests.exe', 'recover', root, env=env)
+        assert recovered['samples'] == 3 and recovered['created'] == 5
+        assert recovered['waits'] == [300000, 900000, 1800000, 1800000, 1200000, 1200000]
+        assert len(reports) == before_recovery + 3 and not pause.exists()
+        recovery_log = (root/'logs/report.log').read_text(encoding='utf-8')
+        assert 'compiled account_unavailable' in recovery_log and 'rpc_code=-32603' in recovery_log
+        protocol = run(build/'ResidentTests.exe', 'protocol-rpc', root, env=env)
+        assert protocol['exit_code'] == 2 and protocol['created'] == 3
+        assert json.loads(pause.read_text())['reason'] == 'rpc_protocol_error'
+        assert run(build/'ResidentTests.exe', 'loop', root, env=env)['created'] == 0
+        run(build/'ResidentTests.exe', 'loop', root, 'resume', env=env)
         retry = run(build/'ResidentTests.exe', 'backoff', root, env=env)
         assert retry['exit_code'] == 2 and retry['created'] == 3
         assert retry['waits'] == [300000, 900000, 1800000]
@@ -94,6 +109,7 @@ with tempfile.TemporaryDirectory(prefix='quota-resident-fixture-') as directory:
         assert cleanup['waits'] == [1200000, 1200000]
         print(json.dumps({'ok': True, 'checks': ['singleton', 'one_initialize_three_reports',
                          'internal_timer_ack', 'identity_token_config_preserved',
+                         'automatic_login_and_rpc_recovery', 'protocol_error_requires_resume',
                          'bounded_backoff_and_persisted_pause', 'explicit_resume',
                          'short_success_does_not_reset_failures', 'uncertain_cleanup_never_restarts']}, indent=2))
     finally:

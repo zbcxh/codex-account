@@ -13,7 +13,41 @@ public static class OtaClient
     /// <summary>加载持久阶段。参数：根。返回：记录。</summary>
     public static Dictionary<string, object> State(string root) { return QuotaClient.Read(OtaCore.PathIn(root, "ota/state.json"), true); }
     /// <summary>读取最高接受序号；无根时不宣称支持。参数：根。返回：能力或空。</summary>
-    public static Dictionary<string, object> Capability(string root) { var t = Trust(root); if (t == null) return null; var s = State(root); return QuotaPrototype.Obj("protocol", 1, "release_seq", s.ContainsKey("highest_seq") ? s["highest_seq"] : 0, "key_id", QuotaClient.String(t, "key_id")); }
+    public static Dictionary<string, object> Capability(string root) { var t = Trust(root); if (t == null) return null; var s = State(root); return QuotaPrototype.Obj("protocol", 1, "release_seq", Math.Max(s.ContainsKey("highest_seq") ? Convert.ToInt64(s["highest_seq"]) : 0, InstalledFloor(root)), "key_id", QuotaClient.String(t, "key_id")); }
+    /// <summary>读取独立的手工安装接受序号。参数：根。返回：最高序号；不覆盖已有OTA事务。</summary>
+    private static long InstalledFloor(string root) { var value = QuotaClient.Read(OtaCore.PathIn(root, "ota/installed-release.json"), true); return value.ContainsKey("highest_seq") ? QuotaClient.Integer(value["highest_seq"], 0, 9007199254740991) : 0; }
+    /// <summary>读取实际安装文件的身份而不启动程序。参数：根。返回：版本和摘要，旧程序未知为null。</summary>
+    public static Dictionary<string, object> InstalledIdentity(string root)
+    {
+        string path = OtaCore.PathIn(root, "bin/CodexQuotaCollector.exe"); if (!File.Exists(path)) return null; string version = FileVersionInfo.GetVersionInfo(path).ProductVersion;
+        if (String.IsNullOrEmpty(version)) return null;
+        return QuotaPrototype.Obj("version", version.Split('+')[0], "sha256", OtaCore.Hash(path));
+    }
+    /// <summary>验签后单调同步本机已安装版本的接受序号。参数：根、签名信封及实际文件身份。返回：是否前移；不下载、不启动任务、不修改原事务。</summary>
+    public static bool AcceptInstalledRelease(string root, Dictionary<string, object> envelope, Dictionary<string, object> installed)
+    {
+        if (envelope == null) return false;
+        var state = State(root); string phase = QuotaClient.String(state, "phase"); if (phase != null && !Terminal(phase)) return false;
+        long floor = Convert.ToInt64(Capability(root)["release_seq"]);
+        string raw = QuotaClient.String(envelope, "manifest"); var parsed = OtaCore.Json.Deserialize<Dictionary<string, object>>(raw);
+        // 仅确认已经安装的同摘要程序，历史清单可以过期；仍验证签名和严格序号，绝不据此安装过期目标。
+        var manifest = OtaCore.Verify(raw, QuotaClient.String(envelope, "signature"), Trust(root), floor, Math.Min(OtaCore.Now(), Convert.ToInt64(parsed["expires_at"]) - 1));
+        if (QuotaClient.String(manifest, "version") != QuotaClient.String(installed, "version") || QuotaClient.String(manifest, "sha256") != QuotaClient.String(installed, "sha256") || OtaCore.Hash(OtaCore.PathIn(root, "bin/CodexQuotaCollector.exe")) != QuotaClient.String(manifest, "sha256")) throw new InvalidOperationException("ota_installed_release_mismatch");
+        QuotaClient.Atomic(root, OtaCore.PathIn(root, "ota/installed-release.json"), OtaCore.Json.Serialize(QuotaPrototype.Obj("highest_seq", manifest["release_seq"], "version", manifest["version"], "sha256", manifest["sha256"], "manifest", raw, "signature", envelope["signature"])));
+        return true;
+    }
+    /// <summary>统一安装持锁后只同步接受序号，不领取任务。参数：根。返回：是否获得匹配签名并同步；网络失败由安装器显示待同步。</summary>
+    public static bool SynchronizeInstalled(string root)
+    {
+        OtaCore.RequireHeldLock(OtaCore.PathIn(root, "ota/poll.lock")); OtaCore.RequireHeldLock(OtaCore.PathIn(root, ".collector.lock"));
+        var config = QuotaClient.Read(OtaCore.PathIn(root, "config.json"), false); var installed = InstalledIdentity(root); var environment = new WindowsOtaEnvironment(); string token = environment.Token(root);
+        var response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", Capability(root), "installed", installed, "sync_only", true)));
+        var data = QuotaClient.Get(response, "data") as Dictionary<string, object>;
+        if (!Object.Equals(QuotaClient.Get(response, "ok"), true) || Object.Equals(QuotaClient.Get(data, "replay"), true)) return false;
+        bool changed = AcceptInstalledRelease(root, QuotaClient.Get(data, "installed_release") as Dictionary<string, object>, installed);
+        if (changed) environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", Capability(root), "installed", installed, "sync_only", true)));
+        return changed;
+    }
     /// <summary>识别最终阶段。参数：阶段名称。返回：是否最终。</summary>
     public static bool Terminal(string phase) { return phase == "installed" || phase == "rolled_back" || phase == "failed"; }
     /// <summary>尽力确认当前本地阶段，不重试不确定写入。参数：根及日志。返回：无，网络失败留待正常联系。</summary>
@@ -38,12 +72,12 @@ public static class OtaClient
                 if (Terminal(phase)) { var ack = QuotaPrototype.Obj("job_id", state["job_id"], "state", phase); if (state.ContainsKey("error")) ack["error"] = state["error"]; environment.Post(Endpoint(config, "ack"), token, OtaCore.Json.Serialize(ack)); }
                 // 未决任务只恢复同一固定升级器，不能用新任务覆盖断电证据。
                 if (phase != null && !Terminal(phase)) { taskToStart = QuotaClient.String(state, "updater_task"); return; }
-                var response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", Capability(root))));
+                var response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", Capability(root), "installed", InstalledIdentity(root))));
                 if (!Object.Equals(QuotaClient.Get(response, "ok"), true)) return;
-                var data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (Object.Equals(QuotaClient.Get(data, "replay"), true)) return; var job = QuotaClient.Get(data, "job") as Dictionary<string, object>; if (job == null) return;
+                var data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (Object.Equals(QuotaClient.Get(data, "replay"), true)) return; if (AcceptInstalledRelease(root, QuotaClient.Get(data, "installed_release") as Dictionary<string, object>, InstalledIdentity(root))) { response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", Capability(root), "installed", InstalledIdentity(root)))); data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (!Object.Equals(QuotaClient.Get(response, "ok"), true) || Object.Equals(QuotaClient.Get(data, "replay"), true)) return; } var job = QuotaClient.Get(data, "job") as Dictionary<string, object>; if (job == null) return;
                 string id = QuotaClient.String(job, "job_id"); Guid parsed;
                 if (!Guid.TryParseExact(id, "D", out parsed) || QuotaClient.String(job, "client_id") != QuotaClient.String(config, "client_id") || id == QuotaClient.String(state, "job_id")) return;
-                long floor = state.ContainsKey("highest_seq") ? QuotaClient.Integer(state["highest_seq"], 0, 9007199254740991) : 0;
+                long floor = Convert.ToInt64(Capability(root)["release_seq"]);
                 string manifest = QuotaClient.String(job, "manifest"), signature = QuotaClient.String(job, "signature");
                 var m = OtaCore.Verify(manifest, signature, Trust(root), floor, OtaCore.Now());
                 if (Convert.ToInt64(job["seq"]) != Convert.ToInt64(m["release_seq"]) || QuotaClient.String(job, "download_path") != "/api/client/ota/download/" + id) throw new InvalidOperationException("ota_job_mismatch");
@@ -110,7 +144,7 @@ public static class OtaUpdater
             if (held == null) return;
             var s = OtaClient.State(root); string phase = QuotaClient.String(s, "phase"); if (phase == null) return;
             var self = Process.GetCurrentProcess(); s["updater_pid"] = self.Id; s["updater_start_ticks"] = self.StartTime.ToUniversalTime().Ticks; OtaCore.Save(root, s);
-            if (OtaClient.Terminal(phase)) { Finish(root, s); Resume(root, s); return; }
+            if (OtaClient.Terminal(phase)) { if (phase == "installed") ValidateInstalled(root); Complete(root, s, delegate { Resume(root, s); }); return; }
             if (phase == "downloading") { string partial = OtaCore.PathIn(root, "ota/candidate.exe"); if (File.Exists(partial)) File.Delete(partial); s["error"] = "download_interrupted"; Phase(root, s, "failed"); return; }
             if (OtaTasks.Access(QuotaClient.String(s, "task_name"), root, false, false) != QuotaClient.String(s, "task_xml") || OtaTasks.Access(QuotaClient.String(s, "updater_task"), root, true, false) != QuotaClient.String(s, "updater_xml")) throw new InvalidOperationException("ota_task_changed");
             var rawManifest = OtaCore.Json.Deserialize<Dictionary<string, object>>(QuotaClient.String(s, "manifest"));
@@ -128,11 +162,29 @@ public static class OtaUpdater
                     delegate { return OtaCore.RunHealth(current, root); },
                     delegate(string value) { Phase(root, s, value); }, delegate(string point) { },
                     delegate { if (OtaTasks.Access(QuotaClient.String(s, "task_name"), root, false, false) != QuotaClient.String(s, "task_xml") || OtaTasks.Access(QuotaClient.String(s, "updater_task"), root, true, false) != QuotaClient.String(s, "updater_xml")) throw new InvalidOperationException("ota_task_changed"); });
-                Finish(root, s);
             }
-            Resume(root, s);
+            Complete(root, s, delegate { Resume(root, s); });
         }
         }
+    }
+    /// <summary>验证已安装状态及固定信任根，允许已过期安装记录恢复但不接受新发布。参数：根。返回：无，摘要或签名冲突抛出异常。</summary>
+    public static void ValidateInstalled(string root)
+    {
+        var state = OtaClient.State(root); if (QuotaClient.String(state, "phase") != "installed") throw new InvalidOperationException("ota_repair_stage");
+        var raw = OtaCore.Json.Deserialize<Dictionary<string, object>>(QuotaClient.String(state, "manifest"));
+        var manifest = OtaCore.Verify(QuotaClient.String(state, "manifest"), QuotaClient.String(state, "signature"), OtaClient.Trust(root), Convert.ToInt64(state["highest_seq"]) - 1, Math.Min(OtaCore.Now(), Convert.ToInt64(raw["expires_at"]) - 1));
+        if (OtaCore.Hash(OtaCore.PathIn(root, "bin/CodexQuotaCollector.exe")) != QuotaClient.String(manifest, "sha256")) throw new InvalidOperationException("ota_current_conflict");
+    }
+    /// <summary>完成安装收尾并恢复任务，记录准确步骤。参数：根、状态和任务恢复边界。返回：无；安全冲突仍抛出并保留现场。</summary>
+    internal static void Complete(string root, Dictionary<string, object> state, Action resume)
+    {
+        state["recovery_step"] = "cleanup"; OtaCore.Save(root, state);
+        Finish(root, state);
+        state["recovery_step"] = "resume"; OtaCore.Save(root, state);
+        resume();
+        state["recovery_step"] = "completed";
+        if (QuotaClient.String(state, "error") == "recovery_required") state["error"] = null;
+        OtaCore.Save(root, state);
     }
     /// <summary>最终阶段至多请求一次原来运行的任务，保持暂停与禁用。参数：根及日志。返回：无。</summary>
     private static void Resume(string root, Dictionary<string, object> state)
@@ -148,7 +200,12 @@ public static class OtaUpdater
     {
         string stop = OtaCore.PathIn(root, "ota/stop.request"), previous = OtaCore.PathIn(root, "ota/previous.exe");
         if (File.Exists(stop)) { if (File.ReadAllText(stop) != QuotaClient.String(state, "job_id")) throw new InvalidOperationException("ota_stop_conflict"); File.Delete(stop); }
-        if (QuotaClient.String(state, "phase") == "installed" && File.Exists(previous)) { if (OtaCore.Hash(previous) != QuotaClient.String(state, "previous_hash")) throw new InvalidOperationException("ota_previous_conflict"); File.Delete(previous); }
+        if (QuotaClient.String(state, "phase") == "installed" && File.Exists(previous)) {
+            if (OtaCore.Hash(previous) != QuotaClient.String(state, "previous_hash")) throw new InvalidOperationException("ota_previous_conflict");
+            // 旧映像可能已释放生命周期锁但尚未关闭文件句柄；仅共享冲突延后清理，不阻止已安装程序恢复。摘要冲突和其他IO错误仍拒绝。
+            try { File.Delete(previous); state["cleanup_deferred"] = false; }
+            catch (IOException error) { int code = error.HResult & 65535; if (code != 32 && code != 33) throw; state["cleanup_deferred"] = true; }
+        }
         if (QuotaClient.String(state, "error") == "manifest_expired") { string candidate = OtaCore.PathIn(root, "ota/candidate.exe"); if (File.Exists(candidate)) { var manifest = OtaCore.Json.Deserialize<Dictionary<string, object>>(QuotaClient.String(state, "manifest")); if (OtaCore.Hash(candidate) != QuotaClient.String(manifest, "sha256")) throw new InvalidOperationException("ota_artifact_conflict"); File.Delete(candidate); } }
     }
     /// <summary>独立任务入口。参数：固定 --apply。返回：成功零，拒绝非零。</summary>
@@ -156,6 +213,6 @@ public static class OtaUpdater
     {
         string root = Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')).FullName;
         try { if (args.Length != 1 || args[0] != "--apply") return 2; Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Idle; Apply(root); return 0; }
-        catch { try { var state = OtaClient.State(root); if (state.ContainsKey("job_id")) { state["error"] = "recovery_required"; OtaCore.Save(root, state); OtaClient.Ack(root, state); } } catch { } return 1; }
+        catch (Exception error) { try { var state = OtaClient.State(root); if (state.ContainsKey("job_id")) { state["error"] = "recovery_required"; state["recovery_error_type"] = error.GetType().Name; state["recovery_error_code"] = error.HResult & 65535; OtaCore.Save(root, state); OtaClient.Ack(root, state); } } catch { } return 1; }
     }
 }

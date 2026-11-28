@@ -141,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix='quota-prototype-fixture-') as temporary
     result = run('--codex', str(fake_exe), '--server', 'https://quota.example.invalid', env=env)
     assert result['account_verified'] and not result['sent_report']
     calls = [json.loads(line) for line in audit.read_text().splitlines()]
-    assert [call['method'] for call in calls] == ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'account/read']
+    assert [call['method'] for call in calls] == ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'account/usage/read', 'account/read']
     assert all(call['params']['refreshToken'] is False for call in calls if call['method'] == 'account/read')
     passes.append('4 MiB stderr drains; exactly read-only RPC; no refreshToken request')
     for mode in ['mismatch', 'timeout', 'oversize', 'invalid_json']:

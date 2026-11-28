@@ -18,10 +18,28 @@ $release=Join-Path $repository 'releases'
 $work=Join-Path $env:TEMP ('quota-package-'+[Guid]::NewGuid().ToString('N'))
 $archiveName='codex-quota-client-'+$Version+'-'+$BuildId+'.zip'
 $target=Join-Path $release $archiveName
-$scripts=@('Install.cmd','Start-Install.ps1','Install-Mode.Core.ps1','Install-Client.ps1','Install-ResidentMode.ps1','Install-OtaSupport.ps1','Install-OtaSupport.Core.ps1','README.txt')
+$scripts=@('Install.cmd','Start-Install.ps1','Install-Mode.Core.ps1','Install-Pairing.Core.ps1','Install-Client.ps1','Install-ResidentMode.ps1','Install-OtaSupport.ps1','Install-OtaSupport.Core.ps1','ota.production.trust.json','README.txt')
 $sources=@('QuotaPrototype.cs','QuotaClient.cs','ResidentProcess.cs','ResidentSession.cs','ResidentCollector.cs','ResidentTaskDefinition.cs','OtaCore.cs','OtaClient.cs','OtaTransaction.cs','build.ps1','package.ps1')+$scripts
 $lock=$null;$pending=$null;$pendingDigest=$null
 try {
+    # 分发仅允许固定正式公钥三个公开字段，防止误将测试根、私钥或运行配置混入安装包。
+    $public=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ota.production.trust.json') -Raw -Encoding UTF8|ConvertFrom-Json
+    if((@($public.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'exponent,key_id,modulus' -or $public.key_id -cne 'codexquota-prod-20261128'){throw '分发公钥字段或标识不符。'}
+    $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
+    try{
+        $key=New-Object Security.Cryptography.RSAParameters
+        $key.Modulus=[Convert]::FromBase64String($public.modulus);$key.Exponent=[Convert]::FromBase64String($public.exponent)
+        $rsa.ImportParameters($key);if($rsa.KeySize -ne 3072){throw '分发公钥必须为RSA-3072。'}
+    }finally{$rsa.PersistKeyInCsp=$false;$rsa.Dispose()}
+    # 分发仅允许固定正式公钥三个公开字段，防止误将测试根、私钥或运行配置混入安装包。
+    $public=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ota.production.trust.json') -Raw -Encoding UTF8|ConvertFrom-Json
+    if((@($public.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'exponent,key_id,modulus' -or $public.key_id -cne 'codexquota-prod-20261128'){throw '分发公钥字段或标识不符。'}
+    $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
+    try{
+        $key=New-Object Security.Cryptography.RSAParameters
+        $key.Modulus=[Convert]::FromBase64String($public.modulus);$key.Exponent=[Convert]::FromBase64String($public.exponent)
+        $rsa.ImportParameters($key);if($rsa.KeySize -ne 3072){throw '分发公钥必须为RSA-3072。'}
+    }finally{$rsa.PersistKeyInCsp=$false;$rsa.Dispose()}
     if((Test-Path -LiteralPath $release) -and ((Get-Item -LiteralPath $release).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'releases不能是目录链接。'}
     [void][IO.Directory]::CreateDirectory($release)
     # 所有发布在同一文件锁下串行，避免两个构建互相清理对方刚交付的安装包。

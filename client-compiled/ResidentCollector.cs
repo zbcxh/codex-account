@@ -32,6 +32,12 @@ public static class ResidentRetry
         if (failures < 1 || failures > 3) throw new InvalidOperationException("invalid_retry_count");
         return new[] { 300000, 900000, 1800000 }[failures - 1];
     }
+
+    /// <summary>识别允许自动恢复的登录态和会话错误。参数：当前错误或旧版暂停原因。返回：是否允许低频重试。</summary>
+    internal static bool CanRecover(string reason) {
+        // 只迁移已知的可重试原因，资源与清理故障、其他历史暂停原因仍须人工处理。
+        return reason == "account_unavailable" || reason == "rpc_error" || reason == "rpc_timeout" || reason == "rpc_closed";
+    }
 }
 
 /// <summary>常驻生命周期与可靠上报编排。参数：已有设备目录、本机程序与资源选择。返回：脱敏退出状态。</summary>
@@ -67,7 +73,12 @@ public static class ResidentCollector
         catch (IOException) { return QuotaPrototype.Obj("ok", true, "skipped", "collector_busy", "exit_code", 0); }
         using (held) {
             string paused = QuotaClient.Fence(root, Path.Combine(root, "resident.paused.json"));
-            if (File.Exists(paused)) { if (!resume) return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2); File.Delete(paused); }
+            if (File.Exists(paused)) {
+                // 兼容旧版因 RPC 故障写入的暂停标记，只有持有生命周期锁的常驻入口可以迁移。
+                if (!resume && !ResidentRetry.CanRecover(QuotaClient.String(QuotaClient.Read(paused, false), "reason")))
+                    return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
+                File.Delete(paused);
+            }
             var config = QuotaClient.Read(QuotaClient.Fence(root, Path.Combine(root, "config.json")), false);
             // 第一次启动即明确采用内部周期；缺失实际字段时兼容五分钟，不伪称期望值已应用。
             object interval; int minutes = config.TryGetValue("reporting_interval_minutes", out interval) ? (int)QuotaClient.Integer(interval, 1, 1440) : 5;
@@ -94,20 +105,25 @@ public static class ResidentCollector
                             }
                         }
                     } catch (Exception error) {
-                        failures++; string code = error is InvalidOperationException ? error.Message : "resident_session_failed";
+                        failures = Math.Min(failures + 1, 3);
+                        string code = error is InvalidOperationException ? error.Message : "resident_session_failed";
                         if (code.Length > 64 || !System.Text.RegularExpressions.Regex.IsMatch(code, "^[a-z_]+$")) code = "resident_session_failed";
-                        QuotaClient.Log(root, code);
+                        var rpc = error as QuotaRpcException;
+                        QuotaClient.Log(root, rpc == null ? code : code + " " + rpc.LogDetails);
                         if (code == "process_tree_cleanup_failed") {
                             // 清理未知不属于可重试故障，立即暂停以免旧树与新树叠加。
                             QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", code, "consecutive_failures", failures)));
                             return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
                         }
-                        if (failures >= 3) {
-                            // 在最后退避前持久化暂停，进程被关闭或再次触发也不会重启风暴。
-                            QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", code, "consecutive_failures", failures)));
+                        bool protocolError = rpc != null && rpc.IsProtocolError;
+                        bool shouldPause = failures == 3 && (protocolError || !ResidentRetry.CanRecover(code));
+                        if (shouldPause) {
+                            // 协议故障单独标记，避免下次启动按旧版通用 RPC 暂停自动恢复。
+                            string reason = protocolError ? "rpc_protocol_error" : code;
+                            QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", reason, "consecutive_failures", failures)));
                         }
-                        if (wait(new[] { stop }, ResidentRetry.DelayMilliseconds(Math.Min(3, failures))) == 0) return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
-                        if (failures >= 3) return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
+                        if (wait(new[] { stop }, ResidentRetry.DelayMilliseconds(failures)) == 0) return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
+                        if (shouldPause) return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
                     }
                     // 正常停止不会被当作启动失败；会话已回收后才允许下次冷启动。
                     if (goodSession && stop.WaitOne(0)) break;

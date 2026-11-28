@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import threading
 import time
 
@@ -296,6 +297,33 @@ with tempfile.TemporaryDirectory(prefix='quota-compiled-client-fixture-') as tem
         assert historical_performance.read_bytes() == before_performance
         checks.append('No stage timing output or performance writes; ordinary logs and historical files preserved')
         checks.append('Formal executable works with existing encrypted token format and HTTP API')
+
+        # 使用独立夹具返回带账号、令牌与换行的 RPC 错误，验证两种模式只落盘安全摘要。
+        rpc_source, rpc_exe = temp/'RpcError.cs', temp/'rpc-error.exe'
+        rpc_source.write_text(fake.replace(
+            '            string body;',
+            r'''            if (id == 3) { Console.WriteLine("{\"id\":3,\"error\":{\"code\":-32603,\"message\":\"Failed to fetch rate limits: HTTP 401 fixture@example.invalid Bearer secret-fixture\\nforged line\",\"data\":\"private-error-data\"}}"); continue; }
+            string body;'''), encoding='utf-8-sig')
+        subprocess.run([str(CSC), '/nologo', '/target:exe', f'/out:{rpc_exe}', str(rpc_source)], capture_output=True, check=True)
+        for mode in ('--run', '--resident'):
+            # 常驻模式进入正常退避后结束独立测试进程，避免等待正式的五分钟退避。
+            root = seed('rpc-error-' + mode[2:])
+            args = [str(CLIENT), mode, '--state-dir', str(root), '--codex', str(rpc_exe)]
+            with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                try:
+                    log = root/'logs/report.log'
+                    deadline = time.monotonic() + 25
+                    while not log.is_file() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    lines = log.read_text(encoding='utf-8').splitlines()
+                    assert len(lines) == 1
+                    assert 'rpc_method=account/rateLimits/read rpc_code=-32603 rpc_message="Failed to fetch rate limits (HTTP 401)"' in lines[0], lines
+                    assert all(secret not in lines[0] for secret in ('fixture@example.invalid', 'secret-fixture', 'forged line', 'private-error-data'))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=10)
+        checks.append('Both collection modes log RPC method, code and safe message without sensitive details')
 
         execute(CLIENT, '--fixture-cert', 'anything', expected=1)
         execute(CLIENT, '--run', '--dry-run', expected=1)

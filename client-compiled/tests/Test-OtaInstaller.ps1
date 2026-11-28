@@ -42,6 +42,39 @@ try {
         if($scenario -eq 'preview' -and (Test-Path -LiteralPath (Join-Path $root 'bin/CodexQuotaUpdater.exe'))){throw '预览写入升级器。'}
     }
     Write-Output ('OTA installer isolated assertions='+$count)
+    # 统一安装入口已持生命周期锁；复用同一锁安装，不能再次竞争或释放调用者的锁。
+    $sharedRoot=Join-Path $temporary 'bundled'
+    [void][QuotaClient]::PrivateDirectory($sharedRoot,$sharedRoot)
+    [void][QuotaClient]::PrivateDirectory($sharedRoot,(Join-Path $sharedRoot 'bin'))
+    $sharedXml=$xml.Replace($root,$sharedRoot)
+    $sharedTasks=@{FixtureCollector=$sharedXml};$sharedCalls=@{registers=0}
+    $sharedRead={param($taskName) return $sharedTasks[$taskName]}
+    $sharedExists={param($taskName) return $sharedTasks.ContainsKey($taskName)}
+    $sharedRegister={param($taskName,$definition) $sharedCalls.registers++;$sharedTasks[$taskName]=$definition}
+    $sharedTrust=@{key_id='temporary_test';modulus='synthetic';exponent='AQAB'}
+    $sharedLock=[IO.File]::Open((Join-Path $sharedRoot '.collector.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try{
+        $arguments=@{Root=$sharedRoot;UpdaterPath=(Join-Path $BuildDirectory 'CodexQuotaUpdater.exe');Trust=$sharedTrust;TaskName='FixtureCollector';ReadTask=$sharedRead;TaskExists=$sharedExists;RegisterTask=$sharedRegister;ReuseExisting=$true;LifecycleLock=$sharedLock;Apply=$true}
+        Invoke-OtaSupportInstall @arguments|Out-Null
+        Invoke-OtaSupportInstall @arguments|Out-Null
+        if($sharedCalls.registers -ne 1 -or -not $sharedLock.CanWrite){throw '重复安装覆盖资产或释放调用者锁'};$count++
+        # 新安装包必须更新旧升级器，同时保留原任务、公钥和调用者锁。
+        $updaterTarget=Join-Path $sharedRoot 'bin/CodexQuotaUpdater.exe'
+        [IO.File]::WriteAllText($updaterTarget,'old synthetic updater')
+        $rejected=$false;try{Invoke-OtaSupportInstall @arguments|Out-Null}catch{$rejected=$true}
+        if(-not $rejected){throw '缺少poll锁仍更新旧升级器'};$count++
+        $poll=[OtaCore]::TryLock((Join-Path $sharedRoot 'ota/poll.lock'))
+        try{Invoke-OtaSupportInstall @arguments|Out-Null}finally{$poll.Dispose()}
+        if((Get-FileHash $updaterTarget).Hash -ne (Get-FileHash (Join-Path $BuildDirectory 'CodexQuotaUpdater.exe')).Hash -or $sharedCalls.registers -ne 1 -or -not $sharedLock.CanWrite){throw '旧升级器未更新或任务锁被改变'};$count++
+        if(@(Get-ChildItem (Join-Path $sharedRoot 'ota') -Filter 'updater-before-install-*').Count -ne 1){throw '旧升级器备份缺失'};$count++
+        $wrongTrust=@{key_id='other';modulus='synthetic';exponent='AQAB'};$arguments.Trust=$wrongTrust
+        $rejected=$false;try{Invoke-OtaSupportInstall @arguments|Out-Null}catch{$rejected=$true}
+        if(-not $rejected -or $sharedCalls.registers -ne 1){throw '不同公钥被静默覆盖'};$count++
+        $arguments.Trust=$sharedTrust;Remove-Item (Join-Path $sharedRoot 'ota.trust.json')
+        $rejected=$false;try{Invoke-OtaSupportInstall @arguments|Out-Null}catch{$rejected=$true}
+        if(-not $rejected){throw '不完整OTA资产被自动覆盖'};$count++
+    }finally{$sharedLock.Dispose()}
+    Write-Output ('Bundled OTA installer cumulative assertions='+$count)
 } finally {
     # 删除前核对随机测试根仍位于系统临时目录，绝不枚举真实安装目录。
     $full=[IO.Path]::GetFullPath($temporary)

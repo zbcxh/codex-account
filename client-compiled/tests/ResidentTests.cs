@@ -96,6 +96,16 @@ public static class ResidentTests
             if (mode == "burst") { Console.Error.Write(new string('x', 1048576)); Console.Error.Flush(); }
             string body;
             if (method == "initialize") body = "{\"userAgent\":\"resident-fixture\"}";
+            else if (mode == "signed-out" && method == "account/read") body = "{\"account\":null}";
+            else if ((mode == "temporary-rpc" || mode == "protocol-rpc") && method == "account/rateLimits/read") {
+                string error = mode == "protocol-rpc" ? "{\"code\":-32602,\"message\":\"Invalid params\"}" :
+                    "{\"code\":-32603,\"message\":\"Failed to fetch rate limits: HTTP 503\"}";
+                Console.WriteLine("{\"id\":" + id + ",\"error\":" + error + "}");
+                Console.Out.Flush();
+                continue;
+            }
+            // 可选接口不支持时不能污染常驻会话或改变身份查询计数。
+            else if (method == "account/usage/read") { Console.WriteLine("{\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"); Console.Out.Flush(); continue; }
             else if (method == "account/rateLimits/read") body = "{\"accountId\":\"11111111-1111-1111-1111-111111111111\",\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"usedPercent\":23,\"windowDurationMins\":300,\"resetsAt\":1900000000}}}";
             else { calls++; string account = mode == "mismatch" && calls % 2 == 0 ? "22222222-2222-2222-2222-222222222222" : "11111111-1111-1111-1111-111111111111";
                 body = "{\"account\":{\"type\":\"chatgpt\",\"email\":\"fixture@example.invalid\",\"planType\":\"pro\"},\"workspaceRouting\":{\"chatgptAccountId\":\"" + account + "\"}}"; }
@@ -105,7 +115,7 @@ public static class ResidentTests
         }
         return 0;
     }
-    /// <summary>执行一个独立场景，使外层 Job 不影响其他测试。参数：场景名。返回：零为通过。</summary>
+    /// <summary>执行一个独立场景，使外层 Job 不影响其他测试。参数：场景名与可选状态目录。返回：零为通过。</summary>
     public static int Main(string[] args)
     {
         if (args.Length == 3 && args[0] == "app-server") { Check(args[1] == "--disable" && args[2] == "plugins", "readonly_instance_flags"); return Fake(); }
@@ -140,12 +150,15 @@ public static class ResidentTests
                 }
                 return 0;
             }
-            if (mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault") {
+            if (mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
                 string root = args[1]; var waits = new List<int>(); int created = 0;
-                Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE", "reuse");
+                Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE", mode == "protocol-rpc" ? mode : "reuse");
                 using (var stop = new ManualResetEvent(false)) {
                     Func<ResidentBudget, IResidentSession> factory = delegate(ResidentBudget budget) {
                         created++; if (mode == "backoff") throw new InvalidOperationException("fixture_init_failure");
+                        // 前两轮模拟未登录，随后模拟上游故障，最后恢复正常账号与额度。
+                        if (mode == "recover") Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE",
+                            created <= 2 ? "signed-out" : created <= 4 ? "temporary-rpc" : "reuse");
                         var session = new ResidentSession(typeof(ResidentTests).Assembly.Location, budget, 8000, 3000, 1000);
                         if (mode == "cleanup") return new UncertainCleanup(session);
                         return mode == "early-fault" ? (IResidentSession)new EarlyFault(session) : session;
@@ -200,7 +213,7 @@ public static class ResidentTests
                             Check((string)first["account_id"] == "11111111-1111-1111-1111-111111111111", "identity");
                             int rounds = mode == "long" ? 300 : 4;
                             for (int i = 0; i < rounds; i++) session.Collect();
-                            Check(session.RequestCount == 1 + (rounds + 1) * 3, "one_initialize_unique_requests");
+                            Check(session.RequestCount == 1 + (rounds + 1) * 4, "one_initialize_unique_requests");
                             Check(budget.MemoryLimitMiB == 200, "steady_after_initialize");
                             if (mode == "cpu") {
                                 var before = budget.Snapshot(); var clock = Stopwatch.StartNew(); Thread.Sleep(2500);

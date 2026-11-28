@@ -27,7 +27,9 @@ public sealed class ResidentSession : IResidentSession
     private long nextId, expected;
     private object result;
     private string failure, version;
-    private bool responseReady, disposed;
+    private string expectedMethod;
+    private QuotaRpcException rpcFailure;
+    private bool responseReady, disposed, expectedOptional;
     public int RequestCount { get; private set; }
     public WaitHandle Faulted { get { return failed; } }
     /// <summary>建立资源受限会话，初始化并在期限内进入稳定预算。参数：可执行路径、预算、启动和查询超时、收敛毫秒。返回：会话。</summary>
@@ -56,7 +58,13 @@ public sealed class ResidentSession : IResidentSession
     /// <summary>原子记录首个脱敏故障并唤醒等待者。参数：固定错误码。返回：无。</summary>
     private void Fail(string code) { lock (gate) { if (failure == null) failure = code; } failed.Set(); ready.Set(); }
     /// <summary>发现故障时拒绝继续会话。参数：无。返回：无或异常。</summary>
-    private void ThrowFailure() { lock (gate) { if (failure != null) throw new InvalidOperationException(failure); if (disposed) throw new InvalidOperationException("rpc_closed"); } }
+    private void ThrowFailure() {
+        lock (gate) {
+            if (rpcFailure != null) throw rpcFailure;
+            if (failure != null) throw new InvalidOperationException(failure);
+            if (disposed) throw new InvalidOperationException("rpc_closed");
+        }
+    }
     /// <summary>持续解析有限行，通知和无关响应不占待处理队列。参数：无。返回：无。</summary>
     private void ReadOutput() {
         try {
@@ -73,7 +81,15 @@ public sealed class ResidentSession : IResidentSession
                     if (!(id is int || id is long)) throw new InvalidOperationException("rpc_invalid_id");
                     lock (gate) {
                         if (Convert.ToInt64(id) != expected || expected == 0 || responseReady) continue;
-                        if (QuotaClient.Get(response, "error") != null) { Fail("rpc_error"); continue; }
+                        object error = QuotaClient.Get(response, "error");
+                        if (error != null) {
+                            // 可选活动接口的业务错误只影响该字段；协议或传输故障仍污染会话。
+                            if (expectedOptional) { result = null; responseReady = true; ready.Set(); continue; }
+                            // 请求编号和方法同锁绑定，且只保留首次故障，避免后续响应覆盖诊断。
+                            if (failure == null) rpcFailure = new QuotaRpcException(expectedMethod, error);
+                            Fail("rpc_error");
+                            continue;
+                        }
                         result = QuotaClient.Get(response, "result"); responseReady = true; ready.Set();
                     }
                 }
@@ -95,13 +111,13 @@ public sealed class ResidentSession : IResidentSession
             }
         } catch { if (!stopping.WaitOne(0)) Fail("resource_state_unknown"); }
     }
-    /// <summary>发送唯一编号的白名单请求，超时污染的会话不可复用。参数：方法、参数和本次超时。返回：匹配结果。</summary>
-    private object Request(string method, object parameters, int timeout) {
-        if (method != "initialize" && method != "account/read" && method != "account/rateLimits/read") throw new InvalidOperationException("non_readonly_method");
+    /// <summary>发送唯一编号的白名单请求，超时污染的会话不可复用。参数：方法、参数、本次超时及可选业务错误降级标志。返回：匹配结果或未知。</summary>
+    private object Request(string method, object parameters, int timeout, bool optional = false) {
+        if (method != "initialize" && method != "account/read" && method != "account/rateLimits/read" && method != "account/usage/read") throw new InvalidOperationException("non_readonly_method");
         ThrowFailure();
         lock (gate) {
             if (expected != 0 || nextId >= 1000000000) throw new InvalidOperationException("rpc_request_conflict");
-            expected = ++nextId; responseReady = false; result = null; RequestCount++;
+            expected = ++nextId; expectedMethod = method; expectedOptional = optional; responseReady = false; result = null; RequestCount++;
         }
         try {
             var json = new JavaScriptSerializer();
@@ -117,18 +133,25 @@ public sealed class ResidentSession : IResidentSession
                 if (remaining <= 0 || !ready.WaitOne(remaining)) { Fail("rpc_timeout"); ThrowFailure(); }
             }
         } catch { Fail("rpc_failed"); ThrowFailure(); throw; }
-        finally { lock (gate) { expected = 0; result = null; responseReady = false; } }
+        finally { lock (gate) { expected = 0; expectedMethod = null; result = null; responseReady = false; } }
     }
-    /// <summary>每轮独立读取前身份、额度、后身份，不缓存账号结论。参数：无。返回：核验报告。</summary>
+    /// <summary>每轮独立读取前身份、额度、可选活动、后身份，不缓存账号结论。参数：无。返回：核验报告。</summary>
     public Dictionary<string, object> Collect() {
         var clock = Stopwatch.StartNew();
         try {
             object before = Request("account/read", QuotaPrototype.Obj("refreshToken", false), queryTimeout);
+            // 官方明确返回空账号时提前退出，等待用户登录后再发起额度查询。
+            var accountResponse = before as Dictionary<string, object>;
+            object account;
+            if (accountResponse != null && accountResponse.TryGetValue("account", out account) && account == null)
+                throw new InvalidOperationException("account_unavailable");
             int remaining = queryTimeout - (int)clock.ElapsedMilliseconds; if (remaining < 1) throw new InvalidOperationException("rpc_timeout");
             object limits = Request("account/rateLimits/read", QuotaPrototype.Obj(), remaining);
             remaining = queryTimeout - (int)clock.ElapsedMilliseconds; if (remaining < 1) throw new InvalidOperationException("rpc_timeout");
+            object usage = Request("account/usage/read", QuotaPrototype.Obj(), remaining, true);
+            remaining = queryTimeout - (int)clock.ElapsedMilliseconds; if (remaining < 1) throw new InvalidOperationException("rpc_timeout");
             object after = Request("account/read", QuotaPrototype.Obj("refreshToken", false), remaining);
-            return QuotaPrototype.Normalize(before, limits, after, version);
+            return QuotaPrototype.Normalize(before, limits, after, version, usage);
         } catch { Fail("collection_failed"); throw; }
     }
     /// <summary>唤醒后台线程并只回收自有会话树，停止后不保留响应。参数：无。返回：无。</summary>

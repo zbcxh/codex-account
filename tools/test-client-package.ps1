@@ -12,7 +12,7 @@ $client=Join-Path $fixture 'client-compiled'
 $shell=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 try {
     # 仅复制源码和安装依赖到隔离仓库，不复制配置、数据库、Git配置或凭据。
-    foreach($file in Get-ChildItem (Join-Path $repository 'client-compiled') -File){if($file.Extension -in '.cs','.ps1','.cmd' -or $file.Name -eq 'README.txt'){Copy-Item -LiteralPath $file.FullName -Destination $client}}
+    foreach($file in Get-ChildItem (Join-Path $repository 'client-compiled') -File){if($file.Extension -in '.cs','.ps1','.cmd' -or $file.Name -in @('README.txt','ota.production.trust.json')){Copy-Item -LiteralPath $file.FullName -Destination $client}}
     & git -C $fixture init --quiet
     if($LASTEXITCODE -ne 0){throw '合成仓库初始化失败'}
     & git -C $fixture -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm fixture
@@ -39,10 +39,13 @@ try {
     $zip=[IO.Compression.ZipFile]::OpenRead($archive)
     try{
         $entries=@($zip.Entries|ForEach-Object {$_.FullName})
-        if($entries.Count -ne 11 -or $entries -notcontains 'Install-Mode.Core.ps1' -or $entries -notcontains 'Install-OtaSupport.Core.ps1' -or @($entries|Where-Object {$_ -match '(config|token|TestDriver|\.cs$)'}).Count){throw '白名单或依赖不符'}
+        if($entries.Count -ne 13 -or $entries -notcontains 'ota.production.trust.json' -or $entries -notcontains 'Install-Pairing.Core.ps1' -or $entries -notcontains 'Install-Mode.Core.ps1' -or $entries -notcontains 'Install-OtaSupport.Core.ps1' -or @($entries|Where-Object {$_ -match '(config|token|TestDriver|\.cs$)'}).Count){throw '白名单或依赖不符'}
         $reader=[IO.StreamReader]::new($zip.GetEntry('manifest.json').Open())
         try{$manifest=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
         if($manifest.build -ne $buildId -or -not $manifest.source_dirty -or -not $manifest.source_hashes){throw '缺少真实构建或源码身份'}
+        $reader=[IO.StreamReader]::new($zip.GetEntry('ota.production.trust.json').Open())
+        try{$public=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
+        if((@($public.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'exponent,key_id,modulus' -or $public.key_id -cne 'codexquota-prod-20261128'){throw '公钥包含额外字段或不是正式标识'}
     }finally{$zip.Dispose()}
     # 同编号不能覆盖既有包，必须在再次构建和清理前拒绝。
     $ErrorActionPreference='Continue'

@@ -36,11 +36,10 @@ function Invoke-InstallModeFlow {
     #>
     param([ValidateSet('Single','Resident')][string]$Mode,[bool]$Paired,[string]$PreviousMode,[bool]$WasEnabled,[bool]$Paused,[scriptblock]$ConfirmSwitch,[scriptblock]$Prepare,[scriptblock]$Apply)
     if($Paired -and $PreviousMode -notin @('Single','Resident')){throw '已有设备任务归属或模式未知，停止安装。'}
-    if($Paused -and $Mode -eq 'Single'){throw '设备处于常驻暂停状态；切换单轮会绕过暂停，已停止。请先人工核验并显式恢复。'}
     # 必须先确认再调用任何写入边界；直接回车默认单轮不能暗中降级既有常驻任务。
     if($Paired -and $PreviousMode -ne $Mode -and -not (& $ConfirmSwitch $PreviousMode $Mode)){return 'Cancelled'}
     if(-not $Paired){& $Prepare|Out-Host}
-    $start=(-not $Paused) -and ((-not $Paired) -or $WasEnabled)
+    $start=$true # 统一安装入口代表用户明确要求恢复采集，原暂停或禁用不阻止安装后启动。
     & $Apply $Mode $start|Out-Host
     return 'Applied'
 }

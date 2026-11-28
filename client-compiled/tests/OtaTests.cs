@@ -150,7 +150,7 @@ public static class OtaTests
             Reject(delegate { OtaCore.CopyVerified(new MemoryStream(new byte[bytes.Length]), output, manifest); });
             if (File.Exists(output)) throw new Exception("partial_artifact_retained"); assertions++;
             Reject(delegate { OtaCore.PathIn(directory, Path.Combine(directory, "..", "escape")); });
-            HttpPolls(directory, rsa, trust);
+            HttpPolls(directory, rsa, trust); InstalledSync(directory, rsa, trust);
         } Transactions(directory); BindingAndLock(directory); ResourceWindow(); Console.WriteLine("OTA isolated assertions=" + assertions); return 0; }
         catch (Exception error) { Console.WriteLine("OTA test failure type=" + error.GetType().Name + " message=" + error.Message); return 1; }
         finally { Directory.Delete(directory, true); }
@@ -171,11 +171,29 @@ public static class OtaTests
         string sid = WindowsIdentity.GetCurrent().User.Value;
         string xml = "<Task><Principals><Principal id=\"Author\"><UserId>" + sid + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Actions Context=\"Author\"><Exec><Command>" + OtaCore.PathIn(root, "bin/CodexQuotaUpdater.exe") + "</Command><Arguments>--apply</Arguments></Exec></Actions></Task>";
         OtaTasks.Validate(root, xml, true); assertions++;
+        // Windows 调度服务会省略默认最低权限字段，回读仍须接受；显式提升权限继续拒绝。
+        OtaTasks.Validate(root, xml.Replace("<RunLevel>LeastPrivilege</RunLevel>", ""), true); assertions++;
         foreach (string bad in new[] { xml.Replace("LeastPrivilege", "HighestAvailable"), xml.Replace("Context=\"Author\"", "Context=\"Other\""), xml.Replace("</Principals>", "<Principal id=\"Other\"><UserId>" + sid + "</UserId></Principal></Principals>") }) { string copy = bad; Reject(delegate { OtaTasks.Validate(root, copy, true); }); }
         byte[] package = Encoding.UTF8.GetBytes("synthetic expired"); string candidate = Path.Combine(root, "ota/candidate.exe"); File.WriteAllBytes(candidate, package);
         var stateExpiry = QuotaPrototype.Obj("phase", "verified", "highest_seq", 7); var expiryManifest = QuotaPrototype.Obj("expires_at", 200, "sha256", Hash(package));
         if (!OtaCore.ExpireVerified(root, stateExpiry, expiryManifest, 200) || QuotaClient.String(OtaClient.State(root), "phase") != "failed" || File.Exists(candidate) || Convert.ToInt32(stateExpiry["highest_seq"]) != 7) throw new Exception("expired_verified_stuck"); assertions++;
         using (var fixture = new OtaHttpFixture(null, package)) { fixture.Slow = true; var watch = Stopwatch.StartNew(); Reject(delegate { OtaCore.Download(new Uri(fixture.Url + "/api/client/ota/download/synthetic"), "synthetic-device-token", candidate, QuotaPrototype.Obj("size", package.Length, "sha256", Hash(package)), 100); }); if (watch.ElapsedMilliseconds >= 900 || File.Exists(candidate)) throw new Exception("download_deadline"); assertions++; }
+    }
+    /// <summary>验证手动安装序号只由同程序签名清单推进且不覆盖旧事务。参数：临时父目录、临时RSA及公钥。返回：无。</summary>
+    private static void InstalledSync(string parent, RSACryptoServiceProvider rsa, Dictionary<string, object> trust)
+    {
+        string root = Path.Combine(parent, "installed_sync"); QuotaClient.PrivateDirectory(root, root); QuotaClient.PrivateDirectory(root, Path.Combine(root, "bin")); QuotaClient.PrivateDirectory(root, Path.Combine(root, "ota"));
+        byte[] bytes = Encoding.UTF8.GetBytes("already installed synthetic collector"); File.WriteAllBytes(Path.Combine(root, "bin/CodexQuotaCollector.exe"), bytes);
+        QuotaClient.Atomic(root, Path.Combine(root, "ota.trust.json"), OtaCore.Json.Serialize(trust));
+        var state = QuotaPrototype.Obj("phase", "installed", "job_id", "old-job", "highest_seq", 1); OtaCore.Save(root, state); string old = File.ReadAllText(Path.Combine(root, "ota/state.json"));
+        var manifest = QuotaPrototype.Obj("protocol", 1, "release_seq", 3, "version", "1.0.3", "platform", "win-x64", "min_updater", 1, "filename", "CodexQuotaCollector.exe", "sha256", Hash(bytes), "size", bytes.Length, "issued_at", 100, "expires_at", 1000, "key_id", "temporary_test");
+        string raw = OtaCore.Json.Serialize(manifest); var envelope = QuotaPrototype.Obj("manifest", raw, "signature", Sign(rsa, raw)); var identity = QuotaPrototype.Obj("version", "1.0.3", "sha256", Hash(bytes));
+        Reject(delegate { OtaClient.AcceptInstalledRelease(root, envelope, QuotaPrototype.Obj("version", "wrong", "sha256", Hash(bytes))); });
+        var bad = QuotaPrototype.Obj("manifest", raw + " ", "signature", envelope["signature"]); Reject(delegate { OtaClient.AcceptInstalledRelease(root, bad, identity); });
+        if (!OtaClient.AcceptInstalledRelease(root, envelope, identity) || Convert.ToInt64(OtaClient.Capability(root)["release_seq"]) != 3 || File.ReadAllText(Path.Combine(root, "ota/state.json")) != old) throw new Exception("installed_sync_failed"); assertions++;
+        Reject(delegate { OtaClient.AcceptInstalledRelease(root, envelope, identity); });
+        state["highest_seq"] = 7; OtaCore.Save(root, state); if (Convert.ToInt64(OtaClient.Capability(root)["release_seq"]) != 7) throw new Exception("installed_floor_decreased"); assertions++;
+        state["phase"] = "verified"; OtaCore.Save(root, state); if (OtaClient.AcceptInstalledRelease(root, envelope, identity)) throw new Exception("active_transaction_overwritten"); assertions++;
     }
     /// <summary>测量独立进程健康窗口的合计提交与CPU，不启动官方程序。参数：无。返回：无。</summary>
     private static void ResourceWindow()
