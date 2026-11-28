@@ -13,15 +13,19 @@ export function signRelease(bytes,privateKey,metadata){
   const envelope={manifest,signature:crypto.sign('RSA-SHA256',Buffer.from(manifest),{key,padding:crypto.constants.RSA_PKCS1_PADDING}).toString('base64')};
   verifyManifest(envelope,crypto.createPublicKey(key),metadata.issued_at,metadata.key_id);return envelope;
 }
-/** 功能：按显式路径生成离线发布资产，不联网或发布；参数：命令行键值选项；返回值：输出目录，异常时退出失败。 */
+/** 功能：按显式路径生成离线发布资产，可绑定正式公钥，不联网或发布；参数：命令行键值选项，public-key可选；返回值：输出目录，异常时退出失败。 */
 function main(args){
-  const options={};for(let index=0;index<args.length;index+=2){if(!['--exe','--private-key','--seq','--version','--key-id','--expires-at','--out'].includes(args[index])||!args[index+1]||Object.hasOwn(options,args[index]))throw Error('bad_options');options[args[index]]=args[index+1];}
-  if(Object.keys(options).length!==7)throw Error('required_options_missing');
+  // 公钥是可选兼容参数；原有七项仍全部必填，不能用可选项顶替必填项。
+  const required=['--exe','--private-key','--seq','--version','--key-id','--expires-at','--out'];
+  const options={};for(let index=0;index<args.length;index+=2){if(![...required,'--public-key'].includes(args[index])||!args[index+1]||Object.hasOwn(options,args[index]))throw Error('bad_options');options[args[index]]=args[index+1];}
+  if(required.some(name=>!Object.hasOwn(options,name)))throw Error('required_options_missing');
   const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'),privatePath=path.resolve(options['--private-key']);
   if(privatePath===root||privatePath.startsWith(root+path.sep))throw Error('signing_key_must_be_outside_repository');
   const output=path.resolve(options['--out']);if(fs.existsSync(output))throw Error('output_must_be_new');
   const bytes=fs.readFileSync(options['--exe']),issued_at=Math.floor(Date.now()/1000);
   const envelope=signRelease(bytes,fs.readFileSync(privatePath),{release_seq:Number(options['--seq']),version:options['--version'],key_id:options['--key-id'],issued_at,expires_at:Number(options['--expires-at'])});
+  // 在创建任何发布资产前用既有正式公钥独立验签，防止误用其他私钥生成无法接收的版本。
+  if(options['--public-key'])verifyManifest(envelope,fs.readFileSync(path.resolve(options['--public-key'])),issued_at,options['--key-id']);
   const manifest=JSON.parse(envelope.manifest);fs.mkdirSync(output,{recursive:false});
   fs.writeFileSync(path.join(output,manifest.sha256+'.exe'),bytes,{flag:'wx'});fs.writeFileSync(path.join(output,'release.json'),JSON.stringify(envelope,null,2),{flag:'wx'});
   console.log(output);
