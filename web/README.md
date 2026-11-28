@@ -26,8 +26,8 @@ npm run build
 管理操作需要授权，口令只驻留内存，页面打开不自动管理写入。
 不切换账号、不替换采集器、不修改现有client_id、设备令牌、配置或历史。
 没有历史/性能接口就不展示模拟曲线、CPU或内存数字。未知额度不等于剩余100%。
-视觉见DESIGN.md；行为和部署边界见UX-CONTRACT.md；仅维护当前 Vue 面板。
+视觉见界面设计规范.md；行为和部署边界见交互行为规范.md；仅维护当前 Vue 面板。
 
 ## 同源正式部署
 
-见 ../docs/VUE-PANEL.md。必要隔离验证已完成；通过server/web-current.json选择独立构建版本，缺少选择器时使用web/dist；历史版本从Git恢复并重新构建。不能把Vite开发代理当作生产认证边界。
+见 ../docs/Vue管理面板部署说明.md。必要隔离验证已完成；通过server/web-current.json选择独立构建版本，缺少选择器时使用web/dist；历史版本从Git恢复并重新构建。不能把Vite开发代理当作生产认证边界。

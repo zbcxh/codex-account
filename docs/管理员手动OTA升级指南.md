@@ -1,8 +1,12 @@
 # 管理员手动 OTA
 
+后续版本统一使用 [采集器版本一键发布指南](采集器版本一键发布指南.md) 的发布入口，自动完成同源ZIP、摘要、递增序号、签名及云端可信版本登记；设备升级任务仍由面板手动下发。
+
 本功能只升级本项目 Windows x64 采集器 EXE。管理员选择设备和可信发布版本后创建任务，设备在下一次正常成功上报后领取。没有安装信任根和独立升级器的旧设备显示不支持。离线、禁用及暂停设备不会因面板操作被启用。
 
 ## 首次可信安装
+
+新版分发ZIP已将正式 `ota.production.trust.json`、独立升级器和安装核心集成到 `Install.cmd`：在应用采集模式的同一生命周期锁内先安装OTA支持，再按原状态恢复采集。已有完整同公钥安装复用，不覆盖升级器或任务；不完整资产或不同公钥拒绝并保留现场。下文独立安装命令保留为维护入口，普通接入人员不再需要执行。
 
 支持版采集器需要手动安装一次。常驻转换仍使用 `Install-ResidentMode.ps1`，默认预览；`-Apply` 保留禁用状态，`-Start` 是单独的启用授权。
 
@@ -43,9 +47,29 @@ node tools/build-ota-release.mjs --exe <采集器EXE> --private-key <仓库外�
 
 ## 隔离验证入口
 
+2026-11-28已为本人设备完成独立升级器、正式公钥和同用户任务的首次安装，保留配对及常驻配置。Windows省略默认RunLevel时按最低权限校验，显式提升权限继续拒绝。云端公钥为 `/opt/codex-accounts/ota-trust/production-20261128.pem`，密钥ID为 `codexquota-prod-20261128`；私钥仅在本机仓库外 `%LOCALAPPDATA%\CodexQuotaSigning\production-20261128\private.pem`，不得提交或上传。首个版本已离线签名，正式发布登记及真实OTA替换尚未执行，不能把能力上报当成完整升级验收。
+
 ```powershell
 node --test tools/test-ota.mjs tools/test-ota-routes.mjs tools/test-ota-release.mjs tools/test-admin-rotation.mjs
 python tools/test-ota-http.py --help
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File client-compiled/build-tests.ps1 -OutputDirectory <独立临时目录>
 # 在构建目录运行 OtaTests.exe；仅临时密钥、合成程序、回环服务与任务替身。
 ```
+# 独立升级页面
+
+任务列表的 `success_reported_at` 为安装确认后、同一设备身份成功采集并接收的目标版本和 SHA-256 匹配上报时间（Unix 秒），没有证据时为 `null`。历史补传、未来时间、仅在线、仅验签或本地检查均不作为成功证据。`installed` 且有该证据显示“升级成功”，否则仍显示等待正常上报；刷新升级列表读取最新判定。客户端阶段与现有数据保持不变。
+
+账号管理分组中的“升级采集器”菜单对应 `/ota`，使用 `menu.ota` 和 `ota.manage` 分别控制页面与操作。页面打开后自动读取可信版本、设备能力和升级任务；刷新只读取快照，不自动选版本、不自动创建任务。设备、状态、升级能力和选择条件单独列出，设备及任务文本单行省略并提供完整提示。原设备监控的升级弹窗入口移除。
+
+既有同时拥有 `menu.devices` 与 `ota.manage` 的用户一次性迁移获得新菜单，普通设备查看者不获新增升级权；后续撤销菜单不会因重启重新授予。设备范围仍按各用户的设备列表限制。
+
+
+## 手动安装版本序号同步（1.0.3）
+
+客户端poll请求增加可选 `installed:{version,sha256}` 与 `sync_only:boolean`；服务端返回可选 `installed_release:{manifest,signature}|null`。只有版本、SHA-256、固定key_id均匹配的已登记可信发布才返回原签名；同步请求不领取或下发任务。旧请求缺少字段时仍兼容。
+
+统一Install.cmd在完成替换、持有生命周期和poll锁时尝试同步，不生成额度报告，不改变配对、周期、模式及禁用暂停。离线或登记未完成时提示待同步，采集器在后续本轮实时上报成功后重新联系；历史补传与重放不触发同步。
+
+客户端独立验签并核对磁盘实际程序摘要和版本，只前移最高接受序号。记录写入私有 `ota/installed-release.json`，与旧OTA事务分开；能力为该记录与原事务最高序号的MAX，不回退、不覆盖活动事务。已安装证明可使用过期签名，但仅确认本机已有程序，绝不据此下载或安装过期发布。
+
+升级页面分“升级列表”和“升级任务快照”页签。列表分列展示当前采集器版本与OTA最高接受序号；任务快照对最近最多200条记录每页10条分页，不自动下发任务。当前版本与最高序号分别展示，手动安装低版本不会降低既有防降级序号。
