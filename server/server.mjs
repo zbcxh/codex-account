@@ -1,6 +1,7 @@
 import http from 'node:http';
 import {IpLocations} from './ip-location.mjs';
 import {ResetCards} from './reset-cards.mjs';
+import {AccountMonitor} from './account-monitor.mjs';
 import {requestSource} from './proxy-source.mjs';
 import {BrowserBindings,browserToken,handleBrowserBindings} from './browser-bindings.mjs';
 import { handleAccountMcp, hasUsableQuota } from './account-mcp.mjs';
@@ -229,7 +230,8 @@ const userAccess = new UserAccess(db);
 const wecomRouting = new WecomRouting(db,{access:userAccess,keyPath:CFG.db+'.wecom-key',sendGroup:sendWecomAlert});
 const deviceCountAlerts = new DeviceCountAlerts(db);
 const resetCards = new ResetCards(db);
-const userHttp = createUserHttp({resetCards,access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
+const accountMonitor = new AccountMonitor(db);
+const userHttp = createUserHttp({accountMonitor,resetCards,access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
   secureRequest:req=>Boolean(req.socket.encrypted||(CFG.trustLoopbackProxy&&req.headers['x-forwarded-proto']==='https')),
   source:req=>{const remote=requestSource(req,CFG.trustLoopbackProxy);return remote!==null&&(CFG.trustLoopbackProxy||ipAllowed(remote))?remote:null;}});
 const security = userHttp.security;
@@ -359,7 +361,7 @@ function handlePair(req, res, body, remote) {
   }
 }
 
-/** 功能：管理授权及生成、列出、查看、撤销配对码；参数：req、res、pathname，查看/:id/reveal正文为空对象；返回值：查看返回code和Unix秒有效期，其余返回安全元数据，均禁止缓存且须当前管理员授权。 */
+/** 功能：管理授权及配对码生成、查看、设备查询和删除；参数：req、res、pathname，reveal/devices正文为空，delete正文name精确确认；返回值：安全元数据或仅授权回查的code，时间Unix秒，均禁缓存且正文后重验权限。 */
 async function handleSecurity(req,res,pathname) {
   res.setHeader('Cache-Control','no-store');
   if (!security.verifyAdmin(req.headers['x-quota-bootstrap'])) return send(res,403,{ error:'bad_bootstrap' });
@@ -382,6 +384,10 @@ async function handleSecurity(req,res,pathname) {
     // 查看入口也在读取正文后重新鉴权，避免轮换期间泄露仍有效的配对码。
     const reveal = /^\/api\/pairing-codes\/(\d+)\/reveal$/.exec(pathname);
     if (reveal) return send(res,200,{ok:true,...security.revealCode(Number(reveal[1])),server_now:nowSec()});
+    const devices = /^\/api\/pairing-codes\/(\d+)\/devices$/.exec(pathname);
+    if (devices) return send(res,200,{ok:true,devices:security.claimedDevices(Number(devices[1]))});
+    const remove = /^\/api\/pairing-codes\/(\d+)\/delete$/.exec(pathname);
+    if (remove) {security.removeCode(Number(remove[1]),body.name);return send(res,200,{ok:true});}
     const match = /^\/api\/pairing-codes\/(\d+)\/revoke$/.exec(pathname);
     if (!match) return send(res,404,{ error:'not_found' });
     security.revokeCode(Number(match[1]));
@@ -394,7 +400,7 @@ async function handleSecurity(req,res,pathname) {
 
 /**
  * 功能：事务保存额度与设备实际周期，并在成功响应中下发期望配置。
- * 参数：req/res 为 HTTP 对象，body 含额度、可选 reporting_status 及 collector_version/build/sha256（字符串或空值），machine 为已鉴权设备，remote 为来源。
+ * 参数：req/res 为 HTTP 对象，body 含额度、可选 account_monitor（白名单账号/工作区及全部额度桶，时间Unix秒，缺省未知）、reset_cards（官方张数及最多64条卡片明细，时间为Unix秒；缺省未知）、reporting_status 及 collector_version/build/sha256（字符串或空值），machine 为已鉴权设备，remote 为来源。
  * 返回值：额度结果及 reporting_config；重放也返回当前配置，不重复写入历史。
  */
 function handleReport(req, res, body, machine, remote) {
@@ -403,6 +409,10 @@ function handleReport(req, res, body, machine, remote) {
     if (body[field] != null && (typeof body[field] !== 'string' || !pattern.test(body[field]))) return send(res, 400, {error:'bad_collector_metadata'});
   }
   if (!reporting.validStatus(body.reporting_status)) return send(res, 400, { error: 'bad_reporting_status' });
+  // 可选自动字段保持旧客户端兼容；异常拒绝整份报告，不能部分写入额度和卡片。
+  let resetObservation,monitorObservation;
+  try { resetObservation = resetCards.validateObservation(body.reset_cards); monitorObservation = accountMonitor.validate(body.account_monitor); }
+  catch(error) { return send(res,400,{error:error.publicCode??'bad_account_monitor'}); }
   const primary = windowRow('primary', body.primary);
   if (!primary) return send(res, 400, { error: 'bad_primary_window' });
 
@@ -460,6 +470,8 @@ function handleReport(req, res, body, machine, remote) {
       base.originator, r.window_minutes, r.used_percent, r.resets_at, base.balance, base.has_credits,
       base.unlimited, base.hit_limit, base.source_seq, body.collector_version ?? null, body.collector_build ?? null, body.collector_sha256?.toLowerCase() ?? null);
   }
+  resetCards.observe(base.account_id,base.source==='app_server'&&body.reset_cards!==undefined?resetObservation:undefined,reportId,collectedAt,reportedAt);
+  accountMonitor.observe(base.account_id,base.source==='app_server'&&body.account_monitor!==undefined?monitorObservation:undefined,reportId,collectedAt,reportedAt);
   // 隐藏由管理员主动恢复，上报与迟到补传不能解除隐藏。
 
   const sessionMtime = num(body.last_session_mtime, { min: 0 });
@@ -802,7 +814,7 @@ function withDisplayName(list, aliases) {
 /**
  * 功能描述：生成面板主状态，并返回默认周期与每台设备的实际在线窗口。
  * 参数：req 为 HTTP 请求；res 为 HTTP 响应。
- * 返回值：写入账号分组、机器状态、映射及刷新时效的 HTTP JSON 响应；设备ip_location为缓存国家、省市、运营商或内网/未知状态，账号关联设备的 last_reported_at 为该账号最后上报秒时间。
+ * 返回值：写入账号分组、机器状态、映射及刷新时效的 HTTP JSON 响应；设备ip_location为缓存国家、省市、运营商或内网/未知状态，账号关联设备的 last_reported_at 为该账号最后上报秒时间；accounts.reset_cards为官方数量及待接管人工补录摘要（含official_available_count、manual_pending_count），account_monitor为账号监控字段，未知值为null。
  */
 function handleState(req, res) {
   const serverNow = nowSec();
@@ -815,7 +827,7 @@ function handleState(req, res) {
       ...m, account_hidden: true, account_id: null, account_known: false, plan_type: null,
       balance: null, has_credits: null, unlimited: null, hit_limit: null, windows: [],
     } : m);
-  const accounts = withAccountDeviceReportTimes(db, withDisplayName(buildAccountGroups(machines, serverNow), aliases));
+  const accounts = withAccountDeviceReportTimes(db, withDisplayName(buildAccountGroups(machines, serverNow), aliases)).map(account=>({...account,reset_cards:resetCards.summary(account.account_id),account_monitor:accountMonitor.describe(account.account_id)}));
   return send(res, 200, {
     server_now: serverNow,
     stale_green_sec: onlineWindowSeconds(reporting.policy().default_interval_minutes),
@@ -904,6 +916,8 @@ async function handleDeviceMerge(req,res,pathname){
   // 预览和执行均不能沿用等待正文前的过期授权。
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
   if(!body||typeof body!=='object'||Array.isArray(body))return send(res,400,{error:'bad_merge_devices'});
+  // 设备管理权限不能绕过可见列表，源和目标都必须属于当前人员可见范围。
+  if(security.canViewDevice&&(!security.canViewDevice(sourceId)||!security.canViewDevice(body.target_id)))return send(res,404,{error:'unknown_machine'});
   if(pathname.endsWith('/merge-preview'))return send(res,200,{ok:true,...deviceMerge.preview(sourceId,body.target_id)});
   return send(res,200,{ok:true,...deviceMerge.execute(sourceId,body.target_id,body.merge_token,body.confirmation)});
  }catch(error){if(error instanceof SyntaxError)return send(res,400,{error:'bad_json'});if(error.publicCode)return send(res,error.status,{error:error.publicCode});throw error;}
@@ -967,10 +981,10 @@ async function handleAccountHidden(req, res, pathname, method) {
   return send(res, 200, { ok: true, account_id: accountId, hidden: method === 'POST' });
 }
 
-/** 功能：处理管理员OTA列表、可信发布和定向任务；参数：HTTP对象及路径，发布含原始清单和签名，任务含设备ID数组和序号；返回值：安全元数据或逐设备结果。 */
+/** 功能：处理管理员OTA列表、可信发布和定向任务；参数：HTTP对象及路径，发布含原始清单和签名，任务含设备ID数组和序号；返回值：安全元数据或逐设备结果，列表success_reported_at为安装后匹配版本摘要的成功上报Unix秒或null。 */
 async function handleOta(req,res,pathname) {
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
-  if(pathname==='/api/ota/list')return send(res,200,{ok:true,...ota.list()});
+  if(pathname==='/api/ota/list')return send(res,200,{ok:true,...ota.list(true)});
   const body=JSON.parse((await readBody(req,res,16384))||'{}');
   // 异步等待后再次核验当前口令，防止轮换期间旧请求继续创建任务。
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
@@ -980,6 +994,8 @@ async function handleOta(req,res,pathname) {
     catch{return send(res,400,{error:'bad_ota_release'});}
   }
   if(!Array.isArray(body.machine_ids)||body.machine_ids.length<1||body.machine_ids.length>100||new Set(body.machine_ids).size!==body.machine_ids.length||body.machine_ids.some(id=>!Number.isSafeInteger(id)||id<1)||!Number.isSafeInteger(body.release_seq)||body.release_seq<1)return send(res,400,{error:'bad_ota_request'});
+  // 多设备下发再次逐项校验服务端可见性，不能通过手工提交隐藏设备编号越权。
+  if(security.canViewDevice&&body.machine_ids.some(id=>!security.canViewDevice(id)))return send(res,403,{error:'permission_denied'});
   // 每台设备独立给出确定结果；客户端重试同版本只领取原任务，不造成重复替换。
   const results=body.machine_ids.map(id=>{const machine=Q.machineById.get(id);if(!machine||deviceMerge.isMerged(id))return {machine_id:id,error:'unknown_machine'};try{return {machine_id:id,job:ota.create(id,machine.client_id,body.release_seq)};}catch{return {machine_id:id,error:'ota_not_eligible'};}});
   return send(res,200,{ok:true,results});
@@ -1113,7 +1129,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/wecom/test') return await handleWecomTest(req, res);
     if(req.method==='POST'&&['/api/wecom/app/status','/api/wecom/app/save'].includes(pathname))return await handleWecomApplication(req,res,pathname.endsWith('/save'));
     // 配对码的查看与撤销共享管理员路由，编号和操作名均严格匹配。
-    if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/(revoke|reveal)$/.test(pathname))) {
+    if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/(revoke|reveal|devices|delete)$/.test(pathname))) {
       return await handleSecurity(req,res,pathname);
     }
     if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases'].includes(pathname)) return await handleOta(req,res,pathname);
@@ -1174,7 +1190,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (isClientWrite) {
-      const raw = await readBody(req, res, 16 * 1024);
+      const raw = await readBody(req, res, 128 * 1024);
       let body;
       try {
         body = JSON.parse(raw || '{}');
@@ -1192,8 +1208,9 @@ const server = http.createServer(async (req, res) => {
       }
       const machine = Q.machineByToken.get(String(req.headers['x-quota-token'] ?? ''));
       if (!machine || deviceMerge.isMerged(machine.machine_id)) return send(res, 401, { error: 'bad_token' });
+      // 可选installed携带版本与SHA256，返回对应签名信封；sync_only仅同步能力不领取任务，旧客户端缺省保持兼容。
       if (pathname === '/api/client/ota/poll') {
-        try { ota.capability(machine.machine_id,machine.client_id,body.capability);return send(res,200,{ok:true,job:ota.claim(machine.machine_id,machine.client_id)}); }
+        try { ota.capability(machine.machine_id,machine.client_id,body.capability);const installed_release=ota.installedRelease(body.capability,body.installed);return send(res,200,{ok:true,installed_release,job:body.sync_only===true||installed_release?null:ota.claim(machine.machine_id,machine.client_id)}); }
         catch {return send(res,400,{error:'bad_ota_capability'});}
       }
       if (pathname === '/api/client/ota/ack') {

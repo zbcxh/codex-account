@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-const MENU_SEEDS=[['overview','概览','/'],['accounts','账号','/accounts'],['devices','设备','/devices'],['mapping','映射','/mapping'],['access','接入','/access'],['settings','系统配置','/settings'],['users','用户管理','/users'],['menus','菜单','/menus'],['notifications','消息推送配置','/notifications']];
+const MENU_SEEDS=[['overview','概览','/'],['accounts','账号','/accounts'],['devices','设备','/devices'],['mapping','映射','/mapping'],['access','接入','/access'],['ota','升级采集器','/ota'],['settings','系统配置','/settings'],['users','用户管理','/users'],['menus','菜单','/menus'],['notifications','消息推送配置','/notifications']];
 export const PERMISSIONS=Object.entries({'accounts.public':'查看公共账号','accounts.all':'查看全部账号','accounts.edit':'编辑账号','accounts.assign':'分配账号','accounts.hide':'隐藏账号','accounts.delete':'删除账号','devices.manage':'管理设备','devices.assign':'关联设备人员','pairing.manage':'管理配对','settings.reporting':'配置上报周期','settings.migration':'配置服务器迁移','settings.cleanup':'管理历史清理','notifications.manage':'配置企业微信机器人','mcp.access':'使用个人MCP接入','ota.manage':'管理升级','users.self':'修改自己的密码','users.directory':'查看用户管理目录','users.manage':'管理用户','permissions.manage':'分配权限','menus.manage':'管理菜单',...Object.fromEntries(MENU_SEEDS.map(([key,label])=>[`menu.${key}`,`访问${label}菜单`]))}).map(([key,label])=>({key,label}));
 const CONFIG_ADMIN_PERMISSIONS=['permissions.manage','users.directory','menu.users','menus.manage','menu.menus'];
 const MENU_ACTIONS={access:['pairing.manage'],users:['users.self','users.directory'],menus:['menus.manage'],settings:['settings.reporting','settings.migration','settings.cleanup'],notifications:['notifications.manage','mcp.access']};
@@ -17,13 +17,38 @@ db.exec('CREATE TABLE IF NOT EXISTS user_id_sequence(id INTEGER PRIMARY KEY CHEC
 for(const [name,type] of [['is_admin','INTEGER NOT NULL DEFAULT 0'],['wecom_userid','TEXT']])if(!db.prepare('PRAGMA table_info(users)').all().some(column=>column.name===name))db.exec(`ALTER TABLE users ADD COLUMN ${name} ${type}`);
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_wecom_userid ON users(wecom_userid COLLATE NOCASE) WHERE wecom_userid IS NOT NULL');
 if(!db.prepare('PRAGMA table_info(user_sessions)').all().some(column=>column.name==='auth_generation'))db.exec('ALTER TABLE user_sessions ADD COLUMN auth_generation TEXT');
+// 永久标记仅用于MCP；不重建旧表或改变现有会话的到期时间。
+if(!db.prepare('PRAGMA table_info(user_sessions)').all().some(column=>column.name==='permanent'))db.exec('ALTER TABLE user_sessions ADD COLUMN permanent INTEGER NOT NULL DEFAULT 0');
 const columns=db.prepare('PRAGMA table_info(system_menus)').all();
 if(!columns.some(column=>column.name==='parent_key'))db.exec('ALTER TABLE system_menus ADD COLUMN parent_key TEXT');
 if(columns.some(column=>column.name==='path'&&column.notnull)){db.exec('BEGIN IMMEDIATE;ALTER TABLE system_menus RENAME TO system_menus_old;CREATE TABLE system_menus(key TEXT PRIMARY KEY,label TEXT NOT NULL,path TEXT UNIQUE,sort_order INTEGER NOT NULL,enabled INTEGER NOT NULL,permission TEXT UNIQUE,parent_key TEXT);INSERT INTO system_menus SELECT key,label,path,sort_order,enabled,permission,parent_key FROM system_menus_old;DROP TABLE system_menus_old;COMMIT;');}
-for(const [index,[key,label,path]] of MENU_SEEDS.entries())db.prepare('INSERT OR IGNORE INTO system_menus(key,label,path,sort_order,enabled,permission,parent_key) VALUES(?,?,?,?,?,?,?)').run(key,label,path,index,1,`menu.${key}`,['overview','accounts','devices'].includes(key)?'monitor':['mapping','access'].includes(key)?'account_admin':'system');
+for(const [index,[key,label,path]] of MENU_SEEDS.entries())db.prepare('INSERT OR IGNORE INTO system_menus(key,label,path,sort_order,enabled,permission,parent_key) VALUES(?,?,?,?,?,?,?)').run(key,label,path,index,1,`menu.${key}`,['overview','accounts','devices'].includes(key)?'monitor':['mapping','access','ota'].includes(key)?'account_admin':'system');
 for(const [index,[key,label]] of [['monitor','运行监控'],['account_admin','账号管理'],['system','系统管理']].entries())db.prepare('INSERT OR IGNORE INTO system_menus(key,label,path,sort_order,enabled,permission,parent_key) VALUES(?,?,NULL,?,1,NULL,NULL)').run(key,label,index);
-for(const [key] of MENU_SEEDS)db.prepare('UPDATE system_menus SET parent_key=? WHERE key=? AND parent_key IS NULL').run(['overview','accounts','devices'].includes(key)?'monitor':['mapping','access'].includes(key)?'account_admin':'system',key);
-this.migrateSettingsMenus();this.consolidateSettingsMenus();this.migrateSystemAdmin();}
+for(const [key] of MENU_SEEDS)db.prepare('UPDATE system_menus SET parent_key=? WHERE key=? AND parent_key IS NULL').run(['overview','accounts','devices'].includes(key)?'monitor':['mapping','access','ota'].includes(key)?'account_admin':'system',key);
+db.exec('CREATE TABLE IF NOT EXISTS user_device_links(user_id INTEGER PRIMARY KEY,machine_id INTEGER NOT NULL)');
+db.exec('CREATE TABLE IF NOT EXISTS device_soft_deletions(machine_id INTEGER PRIMARY KEY,deleted_at INTEGER NOT NULL,deleted_by INTEGER NOT NULL)');
+this.migrateSettingsMenus();this.consolidateSettingsMenus();this.migrateDeviceLinks();this.migrateSystemAdmin();this.migrateOtaMenu();}
+ /** 功能：为已有设备页升级权限迁移独立升级菜单；参数：无；返回值：无，一次迁移且不重授撤销权限。 */
+ migrateOtaMenu(){this.transaction(()=>{
+  if(this.db.prepare("SELECT 1 FROM user_access_migrations WHERE key='ota-menu-v1'").get())return;
+  // 只延续原本同时拥有设备菜单和升级操作的人员，不给普通设备查看者新增升级能力。
+  this.db.exec("INSERT OR IGNORE INTO user_permissions(user_id,permission) SELECT a.user_id,'menu.ota' FROM user_permissions a JOIN user_permissions b ON a.user_id=b.user_id WHERE a.permission='ota.manage' AND b.permission='menu.devices'");
+  this.db.prepare("INSERT INTO user_access_migrations VALUES('ota-menu-v1')").run();
+ });}
+ /** 功能：迁移旧设备关联为可见列表，唯一旧关联兼容为我的设备；参数：无；返回值：无，多条旧关联不猜选归属。 */
+ migrateDeviceLinks(){this.transaction(()=>{
+  if(this.db.prepare("SELECT 1 FROM user_access_migrations WHERE key='device-lists-v1'").get())return;
+  // 只有原来恰好一条明确关联时沿用归属，多条关系全部保留为可见范围等待人工选择。
+  for(const row of this.db.prepare('SELECT user_id,MIN(machine_id) AS machine_id FROM device_user_memberships GROUP BY user_id HAVING COUNT(*)=1').all())this.db.prepare('INSERT OR IGNORE INTO user_device_links VALUES(?,?)').run(row.user_id,row.machine_id);
+  this.db.prepare("INSERT INTO user_access_migrations VALUES('device-lists-v1')").run();
+ });}
+ /** 功能：读取单一关联设备和全部可见设备列表；参数：用户编号；返回值：设备编号及最小名称摘要。 */
+ deviceSelection(id){
+  const device_ids=this.db.prepare('SELECT machine_id FROM device_user_memberships WHERE user_id=? ORDER BY machine_id').all(id).map(row=>row.machine_id);
+  const linked_device_id=this.db.prepare('SELECT machine_id FROM user_device_links WHERE user_id=?').get(id)?.machine_id??null;
+  const device_list=device_ids.map(machine_id=>{const row=this.db.prepare('SELECT * FROM machine WHERE machine_id=?').get(machine_id);return {machine_id,label:this.db.prepare('SELECT name FROM device_profiles WHERE machine_id=?').get(machine_id)?.name||row?.label||row?.hostname||`设备 #${machine_id}`};});
+  return {linked_device_id,device_ids,device_list};
+ }
  /** 功能：为既有首位配置管理员建立显式系统管理员身份；参数：无；返回值：无，一次迁移且不反复恢复被撤身份。 */
  migrateSystemAdmin(){this.transaction(()=>{
   if(this.db.prepare("SELECT 1 FROM user_access_migrations WHERE key='system-admin-v1'").get())return;
@@ -91,17 +116,32 @@ this.migrateSettingsMenus();this.consolidateSettingsMenus();this.migrateSystemAd
  saveMenu(actorId,body){if(!body||typeof body.key!=='string'||typeof body.label!=='string'||!body.label.trim()||body.label.length>80||!Number.isSafeInteger(body.sort_order)||typeof body.enabled!=='boolean')reject('bad_menu');const old=this.db.prepare('SELECT * FROM system_menus WHERE key=?').get(body.key);if(!old)reject('unknown_menu');const parent=body.parent_key===undefined?old.parent_key:body.parent_key;const roots=['monitor','account_admin','system'];if(old.path?!roots.includes(parent):parent!==null)reject('bad_menu');const menus=this.db.prepare("SELECT parent_key FROM system_menus WHERE key='menus'").get();if(!body.enabled&&(body.key==='menus'||body.key===menus.parent_key))reject('last_permission_manager');if(body.key==='menus'&&!this.db.prepare('SELECT enabled FROM system_menus WHERE key=?').get(parent)?.enabled)reject('last_permission_manager');this.db.prepare('UPDATE system_menus SET label=?,sort_order=?,enabled=?,parent_key=? WHERE key=?').run(body.label.trim(),body.sort_order,+body.enabled,parent,body.key);return this.listMenus(null,true).find(row=>row.key===body.key);}
  /** 功能：运行事务；参数：回调；返回值：结果。 */
  transaction(action){this.db.exec('BEGIN IMMEDIATE');try{const r=action();this.db.exec('COMMIT');return r;}catch(e){this.db.exec('ROLLBACK');throw e;}}
- /** 功能：读取安全用户；参数：编号；返回值：用户或空。 */
- getUser(id){if(id===0)return {id:0,username:'admin',name:'系统管理员',enabled:true,is_admin:true,is_system:true,wecom_userid:null,permissions:PERMISSIONS.map(permission=>permission.key)};const row=this.db.prepare('SELECT id,username,name,enabled,is_admin,wecom_userid FROM users WHERE id=?').get(id);return row?{...row,enabled:!!row.enabled,is_admin:!!row.is_admin,permissions:row.is_admin?PERMISSIONS.map(permission=>permission.key):this.db.prepare('SELECT permission FROM user_permissions WHERE user_id=?').all(id).map(x=>x.permission)}:null;}
+ /** 功能：读取安全用户及设备配置；参数：编号；返回值：含linked_device_id、device_ids和最小设备名称列表的用户或空，不含凭据。 */
+ getUser(id){if(id===0)return {id:0,username:'admin',name:'系统管理员',enabled:true,is_admin:true,is_system:true,wecom_userid:null,permissions:PERMISSIONS.map(permission=>permission.key),...this.deviceSelection(id)};const row=this.db.prepare('SELECT id,username,name,enabled,is_admin,wecom_userid FROM users WHERE id=?').get(id);return row?{...row,enabled:!!row.enabled,is_admin:!!row.is_admin,permissions:row.is_admin?PERMISSIONS.map(permission=>permission.key):this.db.prepare('SELECT permission FROM user_permissions WHERE user_id=?').all(id).map(x=>x.permission),...this.deviceSelection(id)}:null;}
  /** 功能：列出用户；参数：无；返回值：列表。 */
  listUsers(){return this.db.prepare('SELECT id FROM users ORDER BY id').all().map(x=>this.getUser(x.id));}
  /** 功能：检查权限；参数：用户与权限；返回值：布尔。 */
  has(user,key){return !!user?.enabled&&user.permissions.includes(key);}
- /** 功能：原子保存用户；参数：操作人及正文；返回值：安全用户。 */
+ /** 功能：原子保存用户及设备配置，关联设备自动加入可见列表；参数：操作人及可选linked_device_id、device_ids正文；返回值：安全用户。 */
  saveUser(actorId,body){return this.transaction(()=>{
   const previous=body?.id?this.getUser(body.id):null;
   if(body?.is_admin!==undefined&&body.is_admin!==(previous?.is_admin??false)&&!this.getUser(actorId)?.is_admin)reject('permission_denied');
-  return this.writeUser(body);
+  const saved=this.writeUser(body);
+  if(body.linked_device_id!==undefined||body.device_ids!==undefined){
+   const actor=this.getUser(actorId);if(!this.has(actor,'devices.assign'))reject('permission_denied',403);
+   if(!actor.is_admin&&saved.device_ids.some(id=>!this.canViewDevice(actor,id)))reject('permission_denied',403);
+   const linked=body.linked_device_id===undefined?saved.linked_device_id:body.linked_device_id;
+   if(linked!==null&&(!Number.isSafeInteger(linked)||linked<1))reject('bad_linked_device');
+   const requested=body.device_ids??saved.device_ids;
+   if(!Array.isArray(requested)||requested.length>1000||requested.some(id=>!Number.isSafeInteger(id)||id<1))reject('bad_device_list');
+   const ids=[...new Set([...requested,...(linked===null?[]:[linked])])].sort((a,b)=>a-b);
+   for(const id of ids){if(!this.db.prepare('SELECT 1 FROM machine WHERE machine_id=?').get(id))reject('unknown_machine');if(!this.canViewDevice(actor,id))reject('permission_denied',403);}
+   this.db.prepare('DELETE FROM user_device_links WHERE user_id=?').run(saved.id);
+   if(linked!==null)this.db.prepare('INSERT INTO user_device_links VALUES(?,?)').run(saved.id,linked);
+   this.db.prepare('DELETE FROM device_user_memberships WHERE user_id=?').run(saved.id);
+   for(const id of ids)this.db.prepare('INSERT INTO device_user_memberships VALUES(?,?,unixepoch(),?)').run(id,saved.id,actorId);
+  }
+  return this.getUser(saved.id);
  });}
  /** 功能：事务删除用户并清理会话权限与人员关联，保留设备和采集历史；参数：操作人编号、目标编号和确认的当前用户名；返回值：含deleted_user_id的对象，目标不存在404、已改名或仍有唯一专属归属409、越权403。 */
  deleteUser(actorId,id,username){return this.transaction(()=>{
@@ -124,7 +164,7 @@ this.migrateSettingsMenus();this.consolidateSettingsMenus();this.migrateSystemAd
     WHERE other.account_id=owned.account_id AND other.user_id<>? AND person.enabled=1) LIMIT 1`).get(id,id);
   if(sole)reject('user_has_private_accounts',409);
   // 只移除人员关系和登录能力；设备资料、额度记录和通知历史不属于用户删除范围。
-  for(const table of ['user_sessions','user_permissions','account_user_memberships','device_user_memberships'])this.db.prepare(`DELETE FROM ${table} WHERE user_id=?`).run(id);
+  for(const table of ['user_sessions','user_permissions','account_user_memberships','device_user_memberships','user_device_links'])this.db.prepare(`DELETE FROM ${table} WHERE user_id=?`).run(id);
   this.db.prepare('DELETE FROM users WHERE id=?').run(id);
   return {deleted_user_id:id};
  });}
@@ -178,32 +218,60 @@ this.migrateSettingsMenus();this.consolidateSettingsMenus();this.migrateSystemAd
  loginSystem(generation){return this.transaction(()=>{this.db.prepare("INSERT OR IGNORE INTO user_access_migrations VALUES('system-login-active')").run();return {...this.issue(0,'web',generation),user:this.getUser(0)};});}
  /** 功能：登录；参数：用户名及密码；返回值：用户和会话。 */
  login(username,password){const row=this.db.prepare('SELECT * FROM users WHERE username=?').get(typeof username==='string'?username:'');if(!row||!row.enabled||!this.validPassword(row,password))reject('invalid_login');return {...this.issue(row.id,'web'),user:this.getUser(row.id)};}
- /** 功能：认证会话；参数：令牌及类型；返回值：当前用户或空。 */
- session(token,kind,generation=null){if(typeof token!=='string'||token.length>256)return null;const row=this.db.prepare('SELECT user_id,auth_generation FROM user_sessions WHERE digest=? AND kind=? AND expires_at>unixepoch()').get(hash(token),kind);if(row?.user_id===0&&(!generation||row.auth_generation!==generation))return null;const user=row?this.getUser(row.user_id):null;return user?.enabled?user:null;}
+ /** 功能：认证会话并仅对MCP接受永久标记；参数：令牌、类型及系统身份代际；返回值：当前启用用户或空，网页始终校验到期。 */
+ session(token,kind,generation=null){if(typeof token!=='string'||token.length>256)return null;const row=this.db.prepare("SELECT user_id,auth_generation FROM user_sessions WHERE digest=? AND kind=? AND (expires_at>unixepoch() OR (kind='mcp' AND permanent=1))").get(hash(token),kind);if(row?.user_id===0&&(!generation||row.auth_generation!==generation))return null;const user=row?this.getUser(row.user_id):null;return user?.enabled?user:null;}
  /** 功能：认证网页；参数：令牌；返回值：用户。 */
  authenticate(token,generation=null){return this.session(token,'web',generation);}
  /** 功能：退出会话；参数：令牌；返回值：无。 */
  logout(token){if(typeof token==='string')this.db.prepare('DELETE FROM user_sessions WHERE digest=?').run(hash(token));}
  /** 功能：修改密码并撤销会话；参数：用户、原密码、新密码；返回值：无。 */
- changePassword(id,current,next){const row=this.db.prepare('SELECT * FROM users WHERE id=?').get(id);if(!row||!this.validPassword(row,current))reject('invalid_login');this.saveUser(id,{...this.getUser(id),password:next});}
- /** 功能：签发MCP会话；参数：用户；返回值：令牌。 */
- issueMcpToken(id,generation=null){return this.issue(id,'mcp',generation);}
+ changePassword(id,current,next){const row=this.db.prepare('SELECT * FROM users WHERE id=?').get(id);if(!row||!this.validPassword(row,current))reject('invalid_login');this.saveUser(id,{...this.getUser(id),password:next,linked_device_id:undefined,device_ids:undefined});}
+ /** 功能：签发限时或永久MCP会话；参数：用户ID、系统身份代际、kind及Unix秒expires_at；返回值：仅本次可见令牌、类型、到期秒时间或null。 */
+ issueMcpToken(id,generation=null,options={}){
+  const now=Math.floor(Date.now()/1000),kind=options.kind??'timed',expires=kind==='permanent'?null:options.expires_at??now+2592000;
+  if(!['timed','permanent'].includes(kind)||(kind==='permanent'&&options.expires_at!=null)||(kind==='timed'&&(!Number.isSafeInteger(expires)||expires<=now||expires>253402300799)))reject('bad_mcp_expiry');
+  // 沿用会话签发的用户与系统代际核验，再设置独立MCP期限；网页认证不接受永久标记。
+  const result=this.issue(id,'mcp',generation);this.db.prepare('UPDATE user_sessions SET expires_at=?,permanent=? WHERE digest=? AND kind=\'mcp\'').run(expires??0,kind==='permanent'?1:0,hash(result.token));
+  return {...result,kind,expires_at:expires};
+ }
  /** 功能：认证MCP；参数：令牌；返回值：用户。 */
  authenticateMcp(token,generation=null){return this.session(token,'mcp',generation);}
  /** 功能：撤销MCP；参数：用户；返回值：无。 */
  revokeMcpTokens(id){this.db.prepare("DELETE FROM user_sessions WHERE user_id=? AND kind='mcp'").run(id);}
  /** 功能：读取账号资料；参数：账号；返回值：池和人员。 */
  accountProfile(id){return {pool:this.db.prepare('SELECT pool FROM account_profiles WHERE account_id=?').get(id)?.pool??'public',user_ids:this.db.prepare('SELECT user_id FROM account_user_memberships WHERE account_id=?').all(id).map(x=>x.user_id)};}
+ /** 功能：读取专属池已配置人员的展示名称；参数：账号ID；返回值：按人员ID排序的名称数组，不包含用户名、权限或凭据，公共池返回空数组。 */
+ accountOwnerNames(id){return this.db.prepare("SELECT u.name FROM account_user_memberships m JOIN users u ON u.id=m.user_id JOIN account_profiles p ON p.account_id=m.account_id WHERE m.account_id=? AND p.pool='private' ORDER BY u.id").all(id).map(row=>row.name);}
  /** 功能：判断账号可见；参数：用户及账号；返回值：布尔。 */
  canViewAccount(user,id){if(!user?.enabled||!id)return false;const p=this.accountProfile(id);return this.has(user,'accounts.all')||this.has(user,'accounts.assign')||(p.pool==='public'?this.has(user,'accounts.public'):p.user_ids.includes(user.id));}
  /** 功能：验证人员集合；参数：编号数组；返回值：去重数组。 */
  members(ids){if(!Array.isArray(ids)||ids.some(id=>!Number.isSafeInteger(id)||id<1||!this.getUser(id)))reject('bad_members');return [...new Set(ids)];}
  /** 功能：保存账号池及人员；参数：操作人、账号及正文；返回值：资料。 */
  saveAccountProfile(actor,id,b){const ids=this.members(b.user_ids);if(!['public','private'].includes(b.pool)||(b.pool==='private'&&!ids.length))reject('bad_pool');if(typeof id!=='string'||!this.db.prepare('SELECT 1 FROM quota_snapshot WHERE account_id=? UNION SELECT 1 FROM account_alias WHERE account_id=? LIMIT 1').get(id,id))reject('unknown_account');return this.transaction(()=>{this.db.prepare('INSERT INTO account_profiles VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET pool=excluded.pool').run(id,b.pool);this.db.prepare('DELETE FROM account_user_memberships WHERE account_id=?').run(id);for(const uid of b.pool==='private'?ids:[])this.db.prepare('INSERT INTO account_user_memberships VALUES(?,?)').run(id,uid);return this.accountProfile(id);});}
+ /** 功能：读取设备软删除状态；参数：设备编号；返回值：Unix秒删除时间或null，不影响上报身份。 */
+ deviceDeletedAt(id){return this.db.prepare('SELECT deleted_at FROM device_soft_deletions WHERE machine_id=?').get(id)?.deleted_at??null;}
+ /** 功能：软删除或恢复设备；参数：操作人编号、设备编号及删除布尔值；返回值：设备编号及Unix秒删除时间，保留配对配置历史。 */
+ setDeviceDeleted(actorId,id,deleted){return this.transaction(()=>{
+  const actor=this.getUser(actorId);
+  if(!this.has(actor,'devices.manage')||!this.canViewDevice(actor,id))reject('permission_denied',403);
+  if(!Number.isSafeInteger(id)||!this.db.prepare('SELECT 1 FROM machine WHERE machine_id=?').get(id))reject('unknown_machine',404);
+  if(typeof deleted!=='boolean')reject('bad_device_deleted');
+  // 独立标记不改machine或快照；重复删除保留第一次时间，正常上报不会清除此标记。
+  if(deleted)this.db.prepare('INSERT OR IGNORE INTO device_soft_deletions VALUES(?,unixepoch(),?)').run(id,actorId);
+  else this.db.prepare('DELETE FROM device_soft_deletions WHERE machine_id=?').run(id);
+  return {machine_id:id,deleted_at:this.deviceDeletedAt(id)};
+ });}
  /** 功能：读取设备资料；参数：设备；返回值：资料。 */
  deviceProfile(id){return {machine_id:id,asset_code:null,name:null,note:null,...this.db.prepare('SELECT * FROM device_profiles WHERE machine_id=?').get(id),user_ids:this.db.prepare('SELECT user_id FROM device_user_memberships WHERE machine_id=?').all(id).map(x=>x.user_id)};}
  /** 功能：保存设备资料人员；参数：操作人、设备及正文；返回值：资料。 */
- saveDeviceProfile(actor,id,b){if(!Number.isSafeInteger(id)||!this.db.prepare('SELECT 1 FROM machine WHERE machine_id=?').get(id))reject('unknown_machine');const ids=this.members(b.user_ids);for(const field of ['asset_code','name','note'])if(b[field]!=null&&(typeof b[field]!=='string'||b[field].length>500))reject('bad_device_profile');return this.transaction(()=>{this.db.prepare('INSERT INTO device_profiles VALUES(?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET asset_code=excluded.asset_code,name=excluded.name,note=excluded.note').run(id,b.asset_code??null,b.name??null,b.note??null);this.db.prepare('DELETE FROM device_user_memberships WHERE machine_id=?').run(id);for(const uid of ids)this.db.prepare('INSERT INTO device_user_memberships VALUES(?,?,unixepoch(),?)').run(id,uid,actor);return this.deviceProfile(id);});}
- /** 功能：判断本人关联设备；参数：用户及设备；返回值：布尔。 */
- ownDevice(user,id){return !!user?.enabled&&this.deviceProfile(id).user_ids.includes(user.id);}
+ saveDeviceProfile(actor,id,b){if(!Number.isSafeInteger(id)||!this.db.prepare('SELECT 1 FROM machine WHERE machine_id=?').get(id))reject('unknown_machine');const ids=this.members(b.user_ids);for(const field of ['asset_code','name','note'])if(b[field]!=null&&(typeof b[field]!=='string'||b[field].length>500))reject('bad_device_profile');return this.transaction(()=>{
+  // 我的设备必须同时可见，设备侧移除人员前应先在用户管理中调整单一关联。
+  if(this.db.prepare('SELECT user_id FROM user_device_links WHERE machine_id=?').all(id).some(row=>!ids.includes(row.user_id)))reject('device_is_linked',409);
+  this.db.prepare('INSERT INTO device_profiles VALUES(?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET asset_code=excluded.asset_code,name=excluded.name,note=excluded.note').run(id,b.asset_code??null,b.name??null,b.note??null);this.db.prepare('DELETE FROM device_user_memberships WHERE machine_id=?').run(id);for(const uid of ids)this.db.prepare('INSERT INTO device_user_memberships VALUES(?,?,unixepoch(),?)').run(id,uid,actor);return this.deviceProfile(id);
+ });}
+ /** 功能：判断唯一关联设备，不按可见列表推断归属；参数：用户及设备编号；返回值：布尔。 */
+ ownDevice(user,id){return !!user?.enabled&&this.db.prepare('SELECT 1 FROM user_device_links WHERE user_id=? AND machine_id=?').get(user.id,id)!==undefined;}
+ /** 功能：校验设备可见列表，系统管理员查看全部；参数：用户及设备编号；返回值：布尔，账号权限不授设备可见性。 */
+ canViewDevice(user,id){return !!user?.enabled&&(user.is_admin||this.db.prepare('SELECT 1 FROM device_user_memberships WHERE user_id=? AND machine_id=?').get(user.id,id)!==undefined);}
 }
+

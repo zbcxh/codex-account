@@ -110,6 +110,11 @@ console.log(JSON.stringify({good:envelope(),next:envelope({release_seq:3,version
             api('/api/client/ota/poll', {'capability': cap}, token='synthetic-wrong-token', expected=401)
             api('/api/client/ota/poll', {}, token=old['token'], expected=400)
             check('有效设备能力初始无任务', api('/api/client/ota/poll', {'capability': cap}, token=first['token'])['job'] is None)
+            installed = json.loads(fixture['good']['manifest'])
+            sync = api('/api/client/ota/poll', {'capability': cap, 'installed': {'version': installed['version'], 'sha256': installed['sha256']}, 'sync_only': True}, token=first['token'])
+            check('手动安装匹配清单只返回签名不领取任务', sync['installed_release'] == fixture['good'] and sync['job'] is None)
+            wrong_sync = api('/api/client/ota/poll', {'capability': cap, 'installed': {'version': installed['version'], 'sha256': 'a' * 64}, 'sync_only': True}, token=first['token'])
+            check('同版本错误摘要不提升序号', wrong_sync['installed_release'] is None and wrong_sync['job'] is None)
             created = api('/api/ota/jobs', {'machine_ids': [first['machine_id'], old['machine_id']], 'release_seq': 2}, administrator=True)['results']
             job = created[0]['job']
             check('旧客户端不支持OTA且按设备返回', created[1]['error'] == 'ota_not_eligible')

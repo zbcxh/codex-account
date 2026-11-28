@@ -93,6 +93,16 @@ export class Ota{
     if(seq<=cap.seq||JSON.parse(release.manifest).expires_at<=this.clock())throw Error('ota_not_eligible');
     const job={job_id:crypto.randomUUID(),machine_id:id,client_id:client,seq,state:'pending',error:null,updated_at:this.clock()};this.db.prepare('INSERT INTO ota_job VALUES(?,?,?,?,?,?,?)').run(...Object.values(job));return job;
   }
+  /** 功能：按本机程序身份返回对应可信发布供客户端验签同步；参数：能力和已安装版本及SHA256；返回值：更高序号的签名信封或null，不创建任务或改写接受序号。 */
+  installedRelease(cap,installed){
+    if(!installed||typeof installed.version!=='string'||typeof installed.sha256!=='string'||!/^[a-f0-9]{64}$/.test(installed.sha256))return null;
+    // 版本相同可能有不同构建，必须连同摘要和固定公钥匹配，不能仅凭版本号提高防降级记录。
+    for(const row of this.db.prepare('SELECT manifest,envelope FROM ota_release WHERE key_id=? AND seq>? ORDER BY seq DESC').all(cap.key_id,cap.release_seq)){
+      const manifest=JSON.parse(row.manifest);
+      if(manifest.version===installed.version&&manifest.sha256===installed.sha256)return JSON.parse(row.envelope);
+    }
+    return null;
+  }
   /** 功能：领取本设备当前任务，终态不重放；参数：设备ID和身份；返回值：任务信封或null。 */
   claim(id,client){
     this.expire(id);
@@ -122,6 +132,17 @@ export class Ota{
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
-  /** 功能：读取管理员可见发布与任务；参数：无；返回值：安全元数据。 */
-  list(){return {releases:this.db.prepare('SELECT manifest FROM ota_release ORDER BY seq DESC').all().map(row=>JSON.parse(row.manifest)),jobs:this.db.prepare('SELECT * FROM ota_job ORDER BY updated_at DESC LIMIT 200').all(),capabilities:this.db.prepare('SELECT * FROM ota_capability').all()};}
+  /** 功能：读取管理员可见发布与任务；参数：confirmReports是否联查完整服务的成功快照；返回值：安全元数据，success_reported_at为安装后匹配版本及摘要的首次上报Unix秒或null，不改变客户端阶段。 */
+  list(confirmReports=false){
+    const releases=this.db.prepare('SELECT manifest FROM ota_release ORDER BY seq DESC').all().map(row=>JSON.parse(row.manifest));
+    const jobs=this.db.prepare('SELECT * FROM ota_job ORDER BY updated_at DESC LIMIT 200').all();
+    // 只接受安装确认后的真实采集，排除历史补传、未来时间及设备身份变化；成功证据保留在历史快照中，不依赖当前在线状态。
+    if(confirmReports)for(const job of jobs){
+      const release=releases.find(item=>item.release_seq===job.seq);
+      job.success_reported_at=job.state==='installed'&&release?this.db.prepare(`SELECT MIN(q.reported_at) AS at FROM quota_snapshot q JOIN machine m ON m.machine_id=q.machine_id
+        WHERE q.machine_id=? AND m.client_id=? AND q.collector_version=? AND q.collector_sha256=?
+        AND q.reported_at>? AND q.collected_at>? AND q.reported_at<=? AND q.collected_at<=?`).get(job.machine_id,job.client_id,release.version,release.sha256,job.updated_at,job.updated_at,this.clock(),this.clock()).at:null;
+    }
+    return {releases,jobs,capabilities:this.db.prepare('SELECT * FROM ota_capability').all()};
+  }
 }

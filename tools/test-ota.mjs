@@ -6,6 +6,18 @@ import {Ota,verifyManifest} from '../server/ota.mjs';
 
 const {publicKey,privateKey}=crypto.generateKeyPairSync('rsa',{modulusLength:3072});
 const now=1800000000;
+test('升级成功证据排除旧上报、历史补传、错版本摘要及变更身份',()=>{
+ const db=new DatabaseSync(':memory:');const ota=new Ota(db,()=>now+100);
+ db.exec('CREATE TABLE machine(machine_id INTEGER,client_id TEXT); CREATE TABLE quota_snapshot(machine_id INTEGER,reported_at INTEGER,collected_at INTEGER,collector_version TEXT,collector_sha256 TEXT); INSERT INTO machine VALUES(1,\'one\')');
+ const manifest=JSON.parse(release().manifest);ota.publish(release(),publicKey);ota.capability(1,'one',{protocol:1,release_seq:0,key_id:'fixture'});const job=ota.create(1,'one',2);ota.ack(1,'one',job.job_id,'installed');
+ const insert=db.prepare('INSERT INTO quota_snapshot VALUES(1,?,?,?,?)');
+ // 安装时间为now+100；历史补传和未来时间不能用来证明恢复采集。
+ for(const [reported,collected,version,sha] of [[now+99,now+99,manifest.version,manifest.sha256],[now+100,now+99,manifest.version,manifest.sha256],[now+101,now+101,'wrong',manifest.sha256],[now+101,now+101,manifest.version,'wrong']])insert.run(reported,collected,version,sha);
+ assert.equal(ota.list(true).jobs[0].success_reported_at,null);
+ ota.clock=()=>now+200;insert.run(now+101,now+101,manifest.version,manifest.sha256);
+ assert.equal(ota.list(true).jobs[0].success_reported_at,now+101);
+ db.exec("UPDATE machine SET client_id='changed'");assert.equal(ota.list(true).jobs[0].success_reported_at,null);db.close();
+});
 test('整数词法与C#一致，拒绝小数及指数形式',()=>{for(const literal of ['1.0','1e0','-0']){const manifest=release().manifest.replace('"protocol":1','"protocol":'+literal);const signature=crypto.sign('RSA-SHA256',Buffer.from(manifest),privateKey).toString('base64');assert.throws(()=>verifyManifest({manifest,signature},publicKey,now));}});
 /** 功能：创建临时签名发布；参数：覆盖字段；返回值：清单信封及合成程序。 */
 function release(extra={}){const bytes=Buffer.from('synthetic executable');const manifest=JSON.stringify({protocol:1,release_seq:2,version:'2.0.0',platform:'win-x64',min_updater:1,filename:'CodexQuotaCollector.exe',sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:bytes.length,issued_at:now-10,expires_at:now+1000,key_id:'fixture',...extra});return {manifest,signature:crypto.sign('RSA-SHA256',Buffer.from(manifest),privateKey).toString('base64'),bytes};}

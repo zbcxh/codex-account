@@ -41,6 +41,8 @@ export class PairingSecurity {
     if (!db.prepare('PRAGMA table_info(pairing_code)').all().some(column => column.name === 'encrypted_code')) {
       db.exec('ALTER TABLE pairing_code ADD COLUMN encrypted_code TEXT');
     }
+    // 删除管理记录保留核销审计和设备身份，只清除可回查秘密并停止后续接入。
+    if (!db.prepare('PRAGMA table_info(pairing_code)').all().some(column => column.name === 'deleted_at')) db.exec('ALTER TABLE pairing_code ADD COLUMN deleted_at INTEGER');
     const saved = db.prepare('SELECT salt, digest FROM admin_authorization WHERE id=1').get();
     // 旧配置仅作为初始来源；一旦页面修改，持久化摘要优先，重启不能复活旧口令。
     if (!saved && initialBootstrap) {
@@ -128,7 +130,7 @@ export class PairingSecurity {
   /** 功能：列出配对码管理元数据；参数：无；返回值：不含明文、密文及摘要的列表，can_reveal表示有效且保存有可回查密文。 */
   listCodes() {
     const now = Math.floor(Date.now()/1000);
-    return this.db.prepare(`SELECT id,name,kind,starts_at,expires_at,created_at,revoked_at,uses,last_used_at,encrypted_code IS NOT NULL AS recoverable FROM pairing_code ORDER BY id DESC`).all().map(({recoverable,...row}) => ({
+    return this.db.prepare(`SELECT id,name,kind,starts_at,expires_at,created_at,revoked_at,uses,last_used_at,encrypted_code IS NOT NULL AS recoverable FROM pairing_code WHERE deleted_at IS NULL ORDER BY id DESC`).all().map(({recoverable,...row}) => ({
       ...row, can_reveal:Boolean(recoverable)&&row.revoked_at===null&&now>=row.starts_at&&(row.expires_at===null||now<row.expires_at)&&!(row.kind==='single'&&row.uses>0),
       status: row.revoked_at !== null ? 'revoked' : row.kind === 'single' && row.uses > 0 ? 'used' :
         row.expires_at !== null && now >= row.expires_at ? 'expired' : now < row.starts_at ? 'scheduled' : 'active'
@@ -160,6 +162,22 @@ export class PairingSecurity {
     if (!Number.isSafeInteger(id) || id < 1) throw rejected('bad_pairing_id');
     if (!this.db.prepare('SELECT id FROM pairing_code WHERE id=?').get(id)) throw rejected('unknown_pairing_code',404);
     this.db.prepare('UPDATE pairing_code SET revoked_at=COALESCE(revoked_at,?) WHERE id=?').run(Math.floor(Date.now()/1000),id);
+  }
+
+  /** 功能：列出邀请曾接入的设备安全摘要；参数：正整数配对记录ID；返回值：设备编号、名称、领取和成功上报秒时间，不含令牌/IP/账号。 */
+  claimedDevices(id) {
+    if (!Number.isSafeInteger(id)||id<1) throw rejected('bad_pairing_id');
+    if (!this.db.prepare('SELECT id FROM pairing_code WHERE id=? AND deleted_at IS NULL').get(id)) throw rejected('unknown_pairing_code',404);
+    return this.db.prepare('SELECT m.machine_id,m.label,m.last_ok_at,c.claimed_at FROM pairing_claim c LEFT JOIN machine m ON m.client_id=c.client_id WHERE c.code_id=? ORDER BY c.claimed_at DESC').all(id);
+  }
+
+  /** 功能：确认名称后删除管理记录并清除密文，保留设备及核销审计；参数：记录ID、确认名称；返回值：无，错误不自动重试。 */
+  removeCode(id,name) {
+    if (!Number.isSafeInteger(id)||id<1) throw rejected('bad_pairing_id');
+    const row=this.db.prepare('SELECT name FROM pairing_code WHERE id=? AND deleted_at IS NULL').get(id);
+    if (!row) throw rejected('unknown_pairing_code',404);
+    if (name!==row.name) throw rejected('pairing_confirmation_mismatch',409);
+    this.db.prepare('UPDATE pairing_code SET deleted_at=?,revoked_at=COALESCE(revoked_at,?),encrypted_code=NULL WHERE id=? AND deleted_at IS NULL').run(Math.floor(Date.now()/1000),Math.floor(Date.now()/1000),id);
   }
 
   /** 功能：事务核销配对码并注册设备，保护原有身份及令牌；参数：code、clientId、proof 为码/身份/可选旧设备令牌，register 为注册回调；返回值：设备记录。 */
