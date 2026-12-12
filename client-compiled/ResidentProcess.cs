@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -201,7 +201,10 @@ public sealed class ResidentProcess : IDisposable
             Output = new StreamReader(new FileStream(parentOut, FileAccess.Read, 4096, false), new UTF8Encoding(false, true), false, 4096); parentOut = null;
             Error = new FileStream(parentError, FileAccess.Read, 4096, false); parentError = null;
             if (ResidentNative.ResumeThread(thread) == UInt32.MaxValue) throw new InvalidOperationException("appserver_start_failed");
-        } catch { Dispose(); throw; }
+        } catch (Exception primary) {
+            try { Dispose(); } catch (Exception cleanup) { throw new ResidentCleanupException(primary, "cleanup_stage=process_startup", cleanup); }
+            throw;
+        }
         finally {
             if (thread != null) thread.Dispose();
             if (initialized) ResidentNative.DeleteProcThreadAttributeList(attributes);
@@ -209,26 +212,34 @@ public sealed class ResidentProcess : IDisposable
             foreach (var handle in new[] { childIn, parentIn, parentOut, childOut, parentError, childError }) if (handle != null) handle.Dispose();
         }
     }
-    /// <summary>终止自身会话树，有限等待并释放管道。参数：无。返回：无。</summary>
+    /// <summary>终止自有会话树并核验退出，返回分项脱敏诊断。参数：无。返回：无，未知状态抛清理异常。</summary>
     public void Dispose() {
-        bool confirmed = true;
+        bool rootExited = process == null, treeEmpty = job == null;
+        int terminateError = 0;
+        bool queryFailed = false;
         try {
-            if (job != null) {
-                if (!ResidentNative.TerminateJobObject(job, 1)) confirmed = false;
-                // 挂起创建后尚未绑定的失败路径也必须回收持有句柄的根进程。
-                if (process != null) { ResidentNative.TerminateProcess(process, 1); if (ResidentNative.WaitForSingleObject(process, 5000) != 0) confirmed = false; }
-                var clock = Stopwatch.StartNew();
-                while (ResidentNative.Get<ResidentNative.Accounting>(job, 1).Active != 0) {
-                    if (clock.ElapsedMilliseconds >= 5000) { confirmed = false; break; }
-                    Thread.Sleep(50);
-                }
+            if (job != null && !ResidentNative.TerminateJobObject(job, 1)) terminateError = Marshal.GetLastWin32Error();
+            // 终止请求可能与自然退出竞争；成功依据实际退出读回，而不是终止 API 的瞬时返回值。
+            if (process != null) {
+                ResidentNative.TerminateProcess(process, 1);
+                rootExited = ResidentNative.WaitForSingleObject(process, 10000) == 0;
             }
-        } catch { confirmed = false; }
+            if (job != null) {
+                var clock = Stopwatch.StartNew();
+                do {
+                    treeEmpty = ResidentNative.Get<ResidentNative.Accounting>(job, 1).Active == 0;
+                    if (treeEmpty || clock.ElapsedMilliseconds >= 10000) break;
+                    Thread.Sleep(50);
+                } while (true);
+            }
+        } catch { queryFailed = true; }
         finally {
             // 回收后管道可能断开；释放不能因刷新错误跳过作业句柄关闭。
             foreach (var stream in new IDisposable[] { Input, Output, Error }) { try { if (stream != null) stream.Dispose(); } catch { } }
             if (process != null) { process.Dispose(); process = null; } if (job != null) { job.Dispose(); job = null; }
         }
-        if (!confirmed) throw new InvalidOperationException("process_tree_cleanup_failed");
+        if (queryFailed || !rootExited || !treeEmpty) throw new ResidentCleanupException(null,
+            "cleanup_stage=process root_exited=" + (rootExited ? "1" : "0") + " tree_empty=" + (treeEmpty ? "1" : "0")
+            + " query_failed=" + (queryFailed ? "1" : "0") + " terminate_error=" + terminateError.ToString(System.Globalization.CultureInfo.InvariantCulture), null);
     }
 }

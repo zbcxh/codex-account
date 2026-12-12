@@ -37,6 +37,8 @@ try {
         foreach($name in @('config.json','token.bin','resident.paused.json','resident.schedule.json')){if([IO.File]::ReadAllText((Join-Path $root $name)) -cne ('synthetic '+$name)){throw '身份或暂停状态被修改。'};$count++}
         if($scenario -eq 'apply'){
             [OtaTasks]::Validate($root,$tasks['FixtureCollector-OTA'],$true)
+            $periodic=[WindowsQuotaTaskStore]::Parse($tasks['FixtureCollector-OTA'])
+            if($periodic.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Triggers']/*[local-name()='TimeTrigger']/*[local-name()='Repetition']/*[local-name()='Interval']").InnerText -cne 'PT5M'){throw '缺少独立五分钟触发'};$count++
             if($calls.registers -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $root 'ota.trust.json'))){throw '未形成唯一固定任务和信任根。'};$count++
         } elseif(Test-Path -LiteralPath (Join-Path $root 'ota.trust.json')){throw '未完成安装写入信任根。'}else{$count++}
         if($scenario -eq 'preview' -and (Test-Path -LiteralPath (Join-Path $root 'bin/CodexQuotaUpdater.exe'))){throw '预览写入升级器。'}
@@ -74,6 +76,14 @@ try {
         $rejected=$false;try{Invoke-OtaSupportInstall @arguments|Out-Null}catch{$rejected=$true}
         if(-not $rejected){throw '不完整OTA资产被自动覆盖'};$count++
     }finally{$sharedLock.Dispose()}
+    $oldDoc=[WindowsQuotaTaskStore]::Parse($sharedTasks['FixtureCollector-OTA'])
+    $triggers=$oldDoc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Triggers']")
+    [void]$triggers.RemoveChild($triggers.SelectSingleNode("*[local-name()='TimeTrigger']"))
+    $oldDoc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']").InnerText='false'
+    $converted=ConvertTo-OtaPeriodicTask $oldDoc.OuterXml
+    if($converted -notmatch 'PT5M' -or [WindowsQuotaTaskStore]::Parse($converted).SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']").InnerText -cne 'false'){throw '周期迁移改变原禁用状态'};$count++
+    $custom=$converted.Replace('PT5M','PT17M')
+    if((ConvertTo-OtaPeriodicTask $custom) -cne $custom){throw '重新安装重置已配置领取周期'};$count++
     Write-Output ('Bundled OTA installer cumulative assertions='+$count)
 } finally {
     # 删除前核对随机测试根仍位于系统临时目录，绝不枚举真实安装目录。

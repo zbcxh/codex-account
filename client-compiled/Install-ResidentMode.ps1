@@ -6,7 +6,7 @@
 .PARAMETER Apply
 明确执行程序替换和同用户任务定义转换；不自动启用或启动任务。
 .PARAMETER Start
-与 Apply 同时指定，表示核验并停止正在运行的已有常驻任务，升级后启用并请求启动任务；启动不等于额度送达。
+与 Apply 同时指定，表示核验并停止正在运行的已有单轮或常驻任务，升级后启用并请求启动任务；启动不等于额度送达。
 .PARAMETER ResumeAfterInstall
 统一安装入口的显式恢复授权；持锁备份并清除暂停标记，保留配对、周期及模式。
 .PARAMETER Mode
@@ -53,7 +53,9 @@ if($BundledOtaDirectory){
     $otaOptions=@{Root=$root;UpdaterPath=$otaUpdater;Trust=$bundledTrust;TaskName=$taskName;ReuseExisting=$true;
         ReadTask={param($name) Export-ScheduledTask -TaskName $name -ErrorAction Stop};
         TaskExists={param($name) [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)};
-        RegisterTask={param($name,$definition) Register-ScheduledTask -TaskName $name -Xml $definition -ErrorAction Stop|Out-Null}}
+        RegisterTask={param($name,$definition) Register-ScheduledTask -TaskName $name -Xml $definition -Force -ErrorAction Stop|Out-Null}}
+    $otaBootstrap=Join-Path $BundledOtaDirectory 'bin/CodexQuotaBootstrap.exe'
+    if(Test-Path -LiteralPath $otaBootstrap){$otaOptions.BootstrapPath=$otaBootstrap}
     Invoke-OtaSupportInstall @otaOptions|Out-Null
 }
 $before=Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
@@ -83,12 +85,12 @@ try {
         $otaState=[OtaClient]::State($root)
         if((Test-Path (Join-Path $root 'ota/stop.request')) -or ($otaState.ContainsKey('phase') -and -not [OtaClient]::Terminal([string]$otaState['phase']))){throw '存在未完成OTA任务，保留现场并停止安装。'}
     }
-    # 只有显式启动授权且核验为原常驻任务时才停止该任务，等待其作业进程释放生命周期锁。
-    if($Start -and $wasResident -and $task.State -eq 'Running'){
+    # 只有显式启动授权且任务归属和原模式均已核验时才停止；单轮也持生命周期锁，不能只处理常驻。
+    if($Start -and (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop).State -eq 'Running'){
         [void][QuotaClient]::Token($root)
         $current=Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
         if($current -cne $before){throw '停止前任务已改变，停止升级。'}
-        Write-Output '正在停止已核验的常驻采集任务，等待进程释放后升级…'
+        Write-Output '正在停止已核验的采集任务，等待进程释放后升级…'
         Stop-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
         $stoppedForUpgrade=$true
     }
@@ -103,14 +105,17 @@ try {
     }while(-not $held)
     # 生命周期锁必须在复制前取得；未确认旧任务完全停止时不替换程序。
     if($stoppedForUpgrade -and (Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop).State -ne 'Ready'){
-        throw '常驻任务停止状态未确认，升级已停止。'
+        throw '采集任务停止状态未确认，升级已停止。'
     }
     # 常驻进程可能在预检后写入暂停并退出；持锁后必须重检，防止切换单轮绕过新暂停。
     if(-not $ResumeAfterInstall -and $Mode -eq 'Single' -and (Test-Path -LiteralPath (Join-Path $root 'resident.paused.json'))){throw '取锁前设备进入暂停，禁止切换单轮；未替换程序或任务。'}
     [void][QuotaClient]::Token($root)
     $current=Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
     if($current -cne $before){throw '任务并发改变，未替换程序或任务。'}
-    if($otaOptions){Invoke-OtaSupportInstall @otaOptions -Apply -LifecycleLock $held|Write-Output}
+    if($otaOptions){
+        Move-CompletedOtaState -Root $root -BackupDirectory $root -CheckOnly
+        Invoke-OtaSupportInstall @otaOptions -Apply -LifecycleLock $held|Write-Output
+    }
     $backups=[QuotaClient]::PrivateDirectory($root,(Join-Path $root 'installation-backups'))
     $backup=[QuotaClient]::PrivateDirectory($root,(Join-Path $backups ([Guid]::NewGuid().ToString('N'))))
     [IO.File]::WriteAllText((Join-Path $backup 'task.xml'),$before,[Text.UTF8Encoding]::new($false))
@@ -132,6 +137,8 @@ try {
         $readback=Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
         if($Mode -eq 'Resident'){[ResidentTaskDefinition]::Validate($root,$readback)}else{[void][WindowsQuotaTaskStore]::Validate($root,$readback)}
         $appliedXml=$readback
+        # 显式手动安装已经取代旧终态版本；持两锁保留原事务，禁止定时升级器再按旧摘要收尾。
+        if($otaOptions){Move-CompletedOtaState -Root $root -BackupDirectory $backup}
         # 仅统一安装的显式恢复在生命周期锁内备份暂停证据，成功替换及任务核验后才清除；失败保留原状态。
         if($ResumeAfterInstall){
             $pauseFile=[QuotaClient]::Fence($root,(Join-Path $root 'resident.paused.json'))
@@ -168,6 +175,6 @@ if($Start){
     if(Test-Path -LiteralPath (Join-Path $root 'resident.paused.json')){throw '设备有暂停标记，本次不启用或启动；请另行核验并显式恢复。'}
     Enable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop|Out-Null
     Start-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop
-    Write-Output ('已请求启动 '+$Mode+' 任务；是否送达须另行核验，不自动清除暂停标记。')
+    Write-Output ('已请求启动 '+$Mode+' 任务；是否送达须另行核验。')
 }
-Write-Output ('模式 '+$Mode+' 已应用，原任务是否禁用由转换前定义保持。私有程序与任务备份：'+$backup)
+Write-Output ('模式 '+$Mode+' 已应用。私有程序与任务备份：'+$backup)

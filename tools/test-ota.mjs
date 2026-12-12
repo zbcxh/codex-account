@@ -86,3 +86,40 @@ test('清单与产物异常不产生发布或任务记录',()=>{
   }
   assert.equal(ota.list().releases.length,0);db.close();
 });
+
+/** 功能：验证显式恢复任务能力和领取隔离；参数：无；返回值：无。 */
+test('恢复任务须独立能力且普通领取不执行，幂等不扩大权限',()=>{
+ const db=new DatabaseSync(':memory:');const ota=new Ota(db,()=>now);ota.publish(release(),publicKey);
+ ota.capability(1,'one',{protocol:1,release_seq:0,key_id:'fixture'});
+ assert.throws(()=>ota.create(1,'one',2,true));
+ ota.capability(1,'one',{protocol:1,release_seq:0,key_id:'fixture',independent_poll:1});
+ const job=ota.create(1,'one',2,true);assert.equal(job.recover,1);
+ assert.equal(ota.claim(1,'one'),null);assert.equal(ota.claim(1,'one',true).recover,1);
+ assert.throws(()=>ota.create(1,'one',2,false));
+ assert.equal(ota.list().capabilities[0].independent_poll,1);
+ // 旧采集器的普通能力报告不得抹掉独立升级器能力，但也不能单独制造恢复任务。
+ ota.capability(1,'one',{protocol:1,release_seq:0,key_id:'fixture'});
+ assert.equal(ota.list().capabilities[0].independent_poll,1);db.close();
+});
+
+test('protocol2 双签名、能力及本次领取门禁',()=>{
+ const updater=Buffer.from('updater');const envelope=release({protocol:2,min_updater:2,updater_filename:'CodexQuotaUpdater.exe',updater_sha256:crypto.createHash('sha256').update(updater).digest('hex'),updater_size:updater.length});
+ const db=new DatabaseSync(':memory:');const ota=new Ota(db,()=>now);assert.equal(verifyManifest(envelope,publicKey,now).protocol,2);ota.publish({...envelope,updater_bytes:updater},publicKey);
+ const cap={protocol:1,release_seq:0,key_id:'fixture'};ota.capability(1,'one',cap);assert.throws(()=>ota.create(1,'one',2));ota.capability(1,'one',{...cap,independent_poll:1,bundle_protocol:2});const job=ota.create(1,'one',2);
+ assert.equal(ota.claim(1,'one',true),null);assert.equal(ota.claim(1,'one',true,2).job_id,job.job_id);ota.capability(1,'one',cap);assert.equal(ota.list().capabilities[0].bundle_protocol,2);
+ const manifest=JSON.parse(envelope.manifest);assert.equal(ota.installedRelease(cap,{version:manifest.version,sha256:manifest.sha256}),null);assert.ok(ota.installedRelease(cap,{version:manifest.version,sha256:manifest.sha256,bundle_protocol:2,updater_version:manifest.version,updater_sha256:manifest.updater_sha256}));db.close();
+});
+
+test('protocol2 只在安装后目标升级器运行及采集上报均确认时成功',()=>{
+ let time=now;const db=new DatabaseSync(':memory:');const ota=new Ota(db,()=>time);
+ db.exec("CREATE TABLE machine(machine_id INTEGER,client_id TEXT);CREATE TABLE quota_snapshot(machine_id INTEGER,reported_at INTEGER,collected_at INTEGER,collector_version TEXT,collector_sha256 TEXT);INSERT INTO machine VALUES(1,'one')");
+ const updater=Buffer.from('updater');const envelope=release({protocol:2,min_updater:2,updater_filename:'CodexQuotaUpdater.exe',updater_sha256:crypto.createHash('sha256').update(updater).digest('hex'),updater_size:updater.length});const manifest=JSON.parse(envelope.manifest);
+ ota.publish({...envelope,updater_bytes:updater},publicKey);const cap={protocol:1,release_seq:0,key_id:'fixture',independent_poll:1,bundle_protocol:2};const installed={bundle_protocol:2,updater_version:manifest.version,updater_sha256:manifest.updater_sha256};ota.capability(1,'one',cap);ota.observeRuntime(1,'one',cap,installed);const job=ota.create(1,'one',2);time++;ota.ack(1,'one',job.job_id,'installed');time++;db.prepare('INSERT INTO quota_snapshot VALUES(1,?,?,?,?)').run(time,time,manifest.version,manifest.sha256);
+ assert.equal(ota.list(true).jobs[0].success_reported_at,null);ota.observeRuntime(1,'one',{...cap,independent_poll:undefined},installed);assert.equal(ota.list(true).jobs[0].success_reported_at,null);ota.observeRuntime(1,'one',cap,{...installed,updater_sha256:'0'.repeat(64)});assert.equal(ota.list(true).jobs[0].success_reported_at,null);ota.observeRuntime(1,'one',cap,installed);assert.equal(ota.list(true).jobs[0].success_reported_at,time);assert.equal(ota.list().capabilities[0].updater_reported_at,time);const confirmedAt=time;time++;ota.observeRuntime(1,'one',cap,{...installed,updater_version:'3.0.0',updater_sha256:'1'.repeat(64)});assert.equal(ota.list().capabilities[0].updater_version,'3.0.0');assert.equal(ota.list(true).jobs[0].success_reported_at,confirmedAt);assert.equal(ota.list(true).jobs[0].updater_reported_at,confirmedAt);db.close();
+});
+
+test('protocol2 严格拒绝错误固定文件、字段、大小及产物摘要',()=>{
+ const updater=Buffer.from('updater');const extra={protocol:2,min_updater:2,updater_filename:'CodexQuotaUpdater.exe',updater_sha256:crypto.createHash('sha256').update(updater).digest('hex'),updater_size:updater.length};
+ for(const override of [{updater_filename:'../evil.exe'},{updater_size:0},{updater_size:20971521},{updater_size:'7'},{updater_sha256:'x'.repeat(64)},{min_updater:1},{unexpected:1}])assert.throws(()=>verifyManifest(release({...extra,...override}),publicKey,now));
+ const db=new DatabaseSync(':memory:');const ota=new Ota(db,()=>now);assert.throws(()=>ota.publish({...release(extra),updater_bytes:Buffer.from('wrong')},publicKey));assert.equal(ota.list().releases.length,0);db.close();
+});

@@ -7,13 +7,15 @@
 仓库外已有正式密钥目录，默认当前用户正式签名目录。
 .PARAMETER ValidDays
 签名清单有效天数，默认90天。
+.PARAMETER Bundle
+显式签发同一安装包中的采集器和升级器为protocol 2；缺省保留protocol 1。
 .PARAMETER NodePath
 可选Node可执行文件；未指定时查找PATH及Codex本地运行时。
 .OUTPUTS
 releases下ZIP、SHA-256及脱敏登记报告；不创建任何设备升级任务。
 #>
 [CmdletBinding()]
-param([string]$Version,[string]$SigningDirectory=(Join-Path $env:LOCALAPPDATA 'CodexQuotaSigning/production-20261128'),[ValidateRange(1,365)][int]$ValidDays=90,[string]$NodePath)
+param([string]$Version,[string]$SigningDirectory=(Join-Path $env:LOCALAPPDATA 'CodexQuotaSigning/production-20261128'),[ValidateRange(1,365)][int]$ValidDays=90,[string]$NodePath,[switch]$Bundle)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Publish-OtaRelease.Core.ps1')
 $repository=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -59,8 +61,9 @@ function Build-PublishPackage {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip=[IO.Compression.ZipFile]::OpenRead($expected)
     try{
-        # 只读取两项固定白名单条目，不把归档路径当作可执行文件系统路径。
-        foreach($name in @('manifest.json','bin/CodexQuotaCollector.exe')){
+        # 只读取固定白名单条目，不把归档路径当作可执行文件系统路径。
+        $entries=@('manifest.json','bin/CodexQuotaCollector.exe');if($Bundle){$entries+='bin/CodexQuotaUpdater.exe'}
+        foreach($name in $entries){
             $entry=$zip.GetEntry($name);if(-not $entry){throw 'package_entry_missing'}
             $destination=Join-Path $stage ([IO.Path]::GetFileName($name))
             $inputStream=$entry.Open();$outputStream=[IO.File]::Open($destination,[IO.FileMode]::CreateNew)
@@ -70,6 +73,7 @@ function Build-PublishPackage {
     $manifest=Get-Content (Join-Path $stage 'manifest.json') -Raw -Encoding UTF8|ConvertFrom-Json
     $collectorDigest=(Get-FileHash (Join-Path $stage 'CodexQuotaCollector.exe')).Hash.ToLowerInvariant()
     if($manifest.version -cne $Version -or $manifest.build -cne $buildId -or $manifest.collector_sha256 -cne $collectorDigest){throw 'package_collector_mismatch'}
+    if($Bundle -and $manifest.updater_sha256 -cne (Get-FileHash (Join-Path $stage 'CodexQuotaUpdater.exe')).Hash.ToLowerInvariant()){throw 'package_updater_mismatch'}
     return $package
 }
 
@@ -87,11 +91,13 @@ function Sign-PublishPackage {
     param($Package,[long]$Sequence)
     $script:signedDirectory=Join-Path $SigningDirectory ('release-'+$Sequence)
     $expiry=[DateTimeOffset]::UtcNow.AddDays($ValidDays).ToUnixTimeSeconds()
-    $null=& $NodePath (Join-Path $toolsRoot 'build-ota-release.mjs') --exe (Join-Path $stage 'CodexQuotaCollector.exe') --private-key (Join-Path $SigningDirectory 'private.pem') --public-key (Join-Path $SigningDirectory 'public.pem') --seq $Sequence --version $Version --key-id $trust.key_id --expires-at $expiry --out $signedDirectory
+    $bundleOptions=@();if($Bundle){$bundleOptions=@('--updater',(Join-Path $stage 'CodexQuotaUpdater.exe'))}
+    $null=& $NodePath (Join-Path $toolsRoot 'build-ota-release.mjs') --exe (Join-Path $stage 'CodexQuotaCollector.exe') --private-key (Join-Path $SigningDirectory 'private.pem') --public-key (Join-Path $SigningDirectory 'public.pem') --seq $Sequence --version $Version --key-id $trust.key_id --expires-at $expiry --out $signedDirectory @bundleOptions
     if($LASTEXITCODE -ne 0){throw 'release_signing_failed'}
     $envelope=Get-Content (Join-Path $signedDirectory 'release.json') -Raw -Encoding UTF8|ConvertFrom-Json
     $manifest=$envelope.manifest|ConvertFrom-Json
     if($manifest.sha256 -cne (Get-FileHash (Join-Path $stage 'CodexQuotaCollector.exe')).Hash.ToLowerInvariant()){throw 'signed_program_mismatch'}
+    if($Bundle -and ($manifest.protocol -ne 2 -or $manifest.updater_sha256 -cne (Get-FileHash (Join-Path $stage 'CodexQuotaUpdater.exe')).Hash.ToLowerInvariant())){throw 'signed_updater_mismatch'}
     return [pscustomobject]@{manifest=$manifest;envelope=$envelope}
 }
 
@@ -125,16 +131,19 @@ function Send-PublishArtifact {
     无；网络结果未知时停止，保留已上传程序和本地发布。
     #>
     param($Signed)
-    $digest=[string]$Signed.manifest.sha256
+    # 双程序逐项按签名摘要上传，缺省单程序流程保持原样。
+    $digests=@([string]$Signed.manifest.sha256);if($Signed.manifest.protocol -eq 2){$digests+=([string]$Signed.manifest.updater_sha256)}
+    foreach($digest in $digests){
     if($digest -cnotmatch '^[a-f0-9]{64}$'){throw 'invalid_artifact_digest'}
     $remote='/var/lib/codex-accounts/ota-artifacts/'+$digest+'.exe'
     $text=Invoke-PublishWorkbench -Arguments @('exec','-i','i-wz9gvc5yusaoavrvurpz','-r','cn-shenzhen','--timeout','30','-c',('if test -e '+$remote+'; then sha256sum '+$remote+'; else echo ARTIFACT_MISSING; fi'))
-    if($text -match ('(?m)^'+$digest+'\s')){return}
+    if($text -match ('(?m)^'+$digest+'\s')){continue}
     if($text -notmatch '(?m)^ARTIFACT_MISSING\s*$'){throw 'remote_artifact_conflict'}
     $remoteStage='/var/lib/codex-accounts/ota-artifacts/.publish-'+[Guid]::NewGuid().ToString('N')
     $null=Invoke-PublishWorkbench -Arguments @('upload',(Join-Path $signedDirectory ($digest+'.exe')),$remoteStage,'-i','i-wz9gvc5yusaoavrvurpz','-r','cn-shenzhen')
     $command='test "$(sha256sum '+$remoteStage+' | cut -d " " -f 1)" = '+$digest+' && chmod 644 '+$remoteStage+' && ln '+$remoteStage+' '+$remote+' && rm '+$remoteStage
     $null=Invoke-PublishWorkbench -Arguments @('exec','-i','i-wz9gvc5yusaoavrvurpz','-r','cn-shenzhen','--timeout','30','-c',$command)
+    }
 }
 
 try{

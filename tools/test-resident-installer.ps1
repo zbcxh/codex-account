@@ -40,9 +40,9 @@ function Export-ScheduledTask {
     return $global:ResidentInstallFixtureXml
 }
 function Register-ScheduledTask {
-    <# .SYNOPSIS 在内存注册替身。 .PARAMETER TaskName 名称。 .PARAMETER TaskPath 路径。 .PARAMETER Xml 定义。 .PARAMETER Force 兼容开关。 .OUTPUTS 无。 #>
+    <# .SYNOPSIS 在内存注册替身。 .PARAMETER TaskName 名称。 .PARAMETER TaskPath 路径。 .PARAMETER Xml 定义。 .PARAMETER Force 已核验任务的显式替换开关。 .OUTPUTS 无。 #>
     param($TaskName,$TaskPath,$Xml,[switch]$Force)
-    if($TaskName.EndsWith('-OTA')){$global:BundledFixtureOtaXml=$Xml;$global:ResidentInstallFixtureCalls.Add('register-ota');return}
+    if($TaskName.EndsWith('-OTA')){if($global:BundledFixtureOtaXml -and -not $Force){throw 'existing_task_requires_force'};$global:BundledFixtureOtaXml=$Xml;$global:ResidentInstallFixtureCalls.Add('register-ota');return}
     $global:ResidentInstallFixtureXml=$Xml;$global:ResidentInstallFixtureCalls.Add('register')
 }
 function Enable-ScheduledTask {
@@ -118,17 +118,32 @@ try {
     if(($newCalls -join ',') -ne 'stop,register,enable,start'){throw '运行中常驻升级未按顺序停止、替换和重启'}
     if((Get-FileHash -LiteralPath (Join-Path $root 'config.json')).Hash -ne $configBefore -or (Get-FileHash -LiteralPath (Join-Path $root 'token.bin')).Hash -ne $tokenBefore){throw '运行中升级改写配对数据'}
     [Console]::WriteLine('PASS 运行中常驻升级：核验任务后停止、释放锁、替换并启动，配对保持')
+    # 两种目标模式都可能撞上正在执行的单轮采集；必须先停已核验任务并释放真实文件锁，不能凭目标模式跳过。
+    foreach($targetMode in @('Single','Resident')){
+        $global:ResidentInstallFixtureState='Ready'
+        & $installer -ExecutablePath $candidate -Mode Single -Apply|Out-Null
+        $global:ResidentInstallFixtureState='Running'
+        $global:ResidentInstallFixtureLock=[IO.File]::Open((Join-Path $root '.collector.lock'),'OpenOrCreate','ReadWrite','None')
+        $callsBefore=$global:ResidentInstallFixtureCalls.Count
+        & $installer -ExecutablePath $candidate -Mode $targetMode -Apply -Start -ResumeAfterInstall|Out-Null
+        $newCalls=@($global:ResidentInstallFixtureCalls|Select-Object -Skip $callsBefore)
+        if(($newCalls -join ',') -cne 'stop,register,enable,start'){throw ('运行中单轮安装未停止释放锁再启动：'+$targetMode)}
+        if($targetMode -eq 'Resident'){[ResidentTaskDefinition]::Validate($root,$global:ResidentInstallFixtureXml)}else{if([WindowsQuotaTaskStore]::Validate($root,$global:ResidentInstallFixtureXml) -ne 30){throw '单轮实际周期被改写'}}
+        foreach($pair in @(@('config.json',$configBefore),@('token.bin',$tokenBefore))){if((Get-FileHash (Join-Path $root $pair[0])).Hash -cne $pair[1]){throw '单轮运行中安装改写配对'}}
+    }
+    [Console]::WriteLine('PASS 运行中单轮安装：同模式及切换常驻均先停止释放锁再启动，身份周期保持')
     # 运行真实统一安装分支，所有系统任务仍为替身；OTA必须在采集恢复前安装且不能重入生命周期锁。
     $bundle=Join-Path $fixture 'bundle';[void][IO.Directory]::CreateDirectory((Join-Path $bundle 'bin'))
     $clientSource=Join-Path (Split-Path $PSScriptRoot -Parent) 'client-compiled'
     foreach($name in @('Install-OtaSupport.Core.ps1','ota.production.trust.json')){Copy-Item (Join-Path $clientSource $name) $bundle}
     Copy-Item (Join-Path $BuildDirectory 'CodexQuotaUpdater.exe') (Join-Path $bundle 'bin')
+    Copy-Item (Join-Path $BuildDirectory 'CodexQuotaBootstrap.exe') (Join-Path $bundle 'bin')
     $scheduleBefore=(Get-FileHash (Join-Path $root 'resident.schedule.json')).Hash
     $global:ResidentInstallFixtureState='Running'
     $callsBefore=$global:ResidentInstallFixtureCalls.Count
     & $installer -ExecutablePath $candidate -Mode Resident -Apply -Start -BundledOtaDirectory $bundle|Out-Null
     $newCalls=@($global:ResidentInstallFixtureCalls|Select-Object -Skip $callsBefore)
-    if(($newCalls -join ',') -cne 'stop,register-ota,register,enable,start'){throw 'OTA首次安装未在采集恢复前完成'}
+    if(($newCalls -join ',') -cne 'stop,register-ota,register-ota,register,enable,start'){throw 'OTA首次安装未在采集恢复前完成'}
     $updaterBefore=(Get-FileHash (Join-Path $root 'bin/CodexQuotaUpdater.exe')).Hash;$trustBefore=(Get-FileHash (Join-Path $root 'ota.trust.json')).Hash
     $global:ResidentInstallFixtureState='Running'
     $callsBefore=$global:ResidentInstallFixtureCalls.Count

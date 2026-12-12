@@ -26,3 +26,7 @@ test('指定正式公钥时拒绝错误私钥且不生成输出，匹配密钥�
     assert.deepEqual(fs.readdirSync(output).sort(),[JSON.parse(envelope.manifest).sha256+'.exe','release.json'].sort());
   }finally{fs.rmSync(directory,{recursive:true,force:true});}
 });
+
+test('protocol2 双程序签名固定字段与各自大小绑定',()=>{
+ const {privateKey,publicKey}=crypto.generateKeyPairSync('rsa',{modulusLength:3072});const updater=Buffer.from('updater');const metadata={release_seq:5,version:'1.2.3',key_id:'fixture',issued_at:100,expires_at:200};const envelope=signRelease(Buffer.from('collector'),privateKey,metadata,updater);const manifest=verifyManifest(envelope,publicKey,150);assert.equal(manifest.protocol,2);assert.equal(manifest.min_updater,2);assert.equal(manifest.updater_sha256,crypto.createHash('sha256').update(updater).digest('hex'));assert.equal(manifest.updater_size,7);assert.equal(signRelease(Buffer.from('collector'),privateKey,{...metadata,updater}).manifest,envelope.manifest);assert.throws(()=>signRelease(Buffer.from('collector'),privateKey,metadata,Buffer.alloc(0)));
+});

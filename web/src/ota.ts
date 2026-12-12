@@ -1,10 +1,12 @@
 import type {Machine,OtaCapability,OtaRelease,OtaJob,OtaCreateResponse} from './types';
 
-/** 功能：说明设备是否可选，离线不等于禁止排队；参数：当前设备、能力、目标发布、任务和Unix秒；返回值：空字符串表示可选，否则返回原因，最终以服务端复核为准。 */
-export function otaEligibility(machine:Pick<Machine,'machine_id'|'client_id'>,cap:OtaCapability|undefined,release:OtaRelease|undefined,jobs:OtaJob[],now:number):string{
+/** 功能：说明设备是否可选，离线不等于禁止排队；参数：当前设备、能力、目标发布、任务、Unix秒和是否恢复故障暂停；返回值：空字符串表示可选；恢复模式须独立能力，双程序发布须bundle_protocol为2，最终以服务端复核为准。 */
+export function otaEligibility(machine:Pick<Machine,'machine_id'|'client_id'>,cap:OtaCapability|undefined,release:OtaRelease|undefined,jobs:OtaJob[],now:number,recover=false):string{
+ if(recover&&cap?.independent_poll!==1)return '需先手动安装独立定时升级支持，才能升级并恢复';
  if(!cap)return '不支持 OTA，需先手动安装支持版及可信根';
  if(cap.client_id!==machine.client_id)return '设备身份已变化，请重新读取能力';
  if(!release)return '请先选择可信发布版本';
+ if(release.protocol===2&&cap.bundle_protocol!==2)return '需先完整安装双程序自更新支持';
  if(release.platform!=='win-x64')return '目标平台不支持';
  if(!Number.isFinite(release.expires_at)||release.expires_at<=now)return '发布已过期';
  if(!cap.key_id||release.key_id!==cap.key_id)return '本机信任根与发布不匹配';
@@ -28,7 +30,17 @@ export function otaError(code:string):string{
  return errors[code]||`升级未完成：${code}`;
 }
 
-/** 功能：发送一次管理员明确确认的任务创建请求；参数：已有内存鉴权请求器、设备编号和人工选定发布序号；返回值：逐设备服务端结果，失败直接抛出且不自动重试。 */
-export function createOtaJobs(send:(path:string,body:unknown)=>Promise<OtaCreateResponse>,machineIds:number[],releaseSeq:number):Promise<OtaCreateResponse>{
- return send('/api/ota/jobs',{machine_ids:machineIds,release_seq:releaseSeq});
+/** 功能：发送一次管理员明确确认的任务创建请求；参数：已有内存鉴权请求器、设备编号和人工选定发布序号和显式恢复标志；返回值：逐设备服务端结果，失败直接抛出且不自动重试。 */
+export function createOtaJobs(send:(path:string,body:unknown)=>Promise<OtaCreateResponse>,machineIds:number[],releaseSeq:number,recover=false):Promise<OtaCreateResponse>{
+ return send('/api/ota/jobs',{machine_ids:machineIds,release_seq:releaseSeq,...(recover?{recover:true}:{})});
+}
+
+/** 功能：说明人工选定发布的替换范围；参数：可信发布元数据；返回值：双程序或兼容单采集器范围。 */
+export function otaUpdateScope(release:OtaRelease):string{
+ return release.protocol===2?'采集器 + 升级器（双程序）':'仅采集器';
+}
+
+/** 功能：说明设备实际已上报的双程序能力；参数：与设备身份匹配的能力或未知；返回值：单行能力提示，缺省不推断支持。 */
+export function otaBundleCapability(cap:OtaCapability|undefined):string{
+ return cap?.bundle_protocol===2?'支持双程序自更新':'未上报 / 需完整安装';
 }

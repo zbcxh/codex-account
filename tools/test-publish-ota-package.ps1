@@ -1,16 +1,19 @@
 ﻿<#
 .SYNOPSIS
 在临时合成仓库中执行真实打包与签名函数，验证同源程序及旧包保留，不访问正式服务或密钥。
+.PARAMETER Bundle
+同时验证同包双程序签发。
 .PARAMETER NodePath
 用于生成临时测试密钥和调用离线签发工具的Node路径。
 .OUTPUTS
 实际构建与验签断言结果。
 #>
-param([string]$NodePath=(Join-Path $env:USERPROFILE '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe'))
+param([string]$NodePath=(Join-Path $env:USERPROFILE '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe'),[switch]$Bundle)
 $ErrorActionPreference='Stop'
 $sourceRoot=Split-Path $PSScriptRoot -Parent
 $toolsRoot=$PSScriptRoot
-$fixture=Join-Path $env:TEMP ('quota-publish-test-'+[Guid]::NewGuid().ToString('N'))
+# 使用规范长路径，避免子PowerShell解析脚本路径后与8.3短路径字符串不一致。
+$fixture=Join-Path (Get-Item -LiteralPath $env:TEMP).FullName ('quota-publish-test-'+[Guid]::NewGuid().ToString('N'))
 $repository=Join-Path $fixture 'repository';$SigningDirectory=Join-Path $fixture 'signing';$stage=Join-Path $fixture 'stage'
 $shell=Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $Version='1.0.9';$buildId='20990101T010203000Z';$ValidDays=1;$trust=[pscustomobject]@{key_id='synthetic-root'}
@@ -38,7 +41,12 @@ try{
     $artifact=Join-Path $signedDirectory ($signed.manifest.sha256+'.exe')
     if((Get-FileHash $artifact).Hash -cne (Get-FileHash (Join-Path $stage 'CodexQuotaCollector.exe')).Hash){throw 'zip_signed_program_differ'}
     if([IO.File]::ReadAllText($old) -cne 'old-package' -or [IO.File]::ReadAllText(($old+'.sha256.txt')) -cne 'old-checksum'){throw 'old_package_changed'}
-    if(@(Get-ChildItem $signedDirectory -File).Count -ne 2){throw 'signing_output_leaked_files'}
+    if($Bundle){
+        $updaterArtifact=Join-Path $signedDirectory ($signed.manifest.updater_sha256+'.exe')
+        if($signed.manifest.protocol -ne 2 -or (Get-FileHash $updaterArtifact).Hash -cne (Get-FileHash (Join-Path $stage 'CodexQuotaUpdater.exe')).Hash){throw 'zip_signed_updater_differ'}
+    }
+    $expectedFiles=2;if($Bundle){$expectedFiles=3}
+    if(@(Get-ChildItem $signedDirectory -File).Count -ne $expectedFiles){throw 'signing_output_leaked_files'}
     Write-Output 'OTA real package/sign integration=passed; same_program=true; old_packages_preserved=true'
 }finally{
     $absolute=[IO.Path]::GetFullPath($fixture);$temporaryRoot=[IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')+'\'

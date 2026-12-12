@@ -25,12 +25,19 @@ $output = Join-Path $outputRoot 'CodexQuotaCollector.exe'
 $metadata = Join-Path $outputRoot 'CollectorAssemblyInfo.cs'
 # 仅向隔离构建目录生成程序集属性，两种可执行入口使用相同构建身份。
 [IO.File]::WriteAllText($metadata, ('using System.Reflection;' + "`n" + '[assembly: AssemblyVersion("' + $Version + '.0")]' + "`n" + '[assembly: AssemblyFileVersion("' + $Version + '.0")]' + "`n" + '[assembly: AssemblyInformationalVersion("' + $Version + '+' + $BuildId + '")]'), [Text.Encoding]::UTF8)
-& $compiler /nologo /codepage:65001 /optimize+ /platform:x64 /target:exe /main:QuotaClient /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Xml.dll ('/out:' + $output) $metadata (Join-Path $PSScriptRoot 'QuotaPrototype.cs') (Join-Path $PSScriptRoot 'QuotaClient.cs') (Join-Path $PSScriptRoot 'ResidentProcess.cs') (Join-Path $PSScriptRoot 'ResidentSession.cs') (Join-Path $PSScriptRoot 'ResidentCollector.cs') (Join-Path $PSScriptRoot 'ResidentTaskDefinition.cs') (Join-Path $PSScriptRoot 'OtaCore.cs') (Join-Path $PSScriptRoot 'OtaClient.cs') (Join-Path $PSScriptRoot 'OtaTransaction.cs')
+& $compiler /nologo /codepage:65001 /optimize+ /platform:x64 /target:exe /main:QuotaClient /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Xml.dll /reference:System.Management.dll ('/out:' + $output) $metadata (Join-Path $PSScriptRoot 'QuotaPrototype.cs') (Join-Path $PSScriptRoot 'QuotaClient.cs') (Join-Path $PSScriptRoot 'ResidentProcess.cs') (Join-Path $PSScriptRoot 'ResidentSession.cs') (Join-Path $PSScriptRoot 'ResidentCollector.cs') (Join-Path $PSScriptRoot 'ResidentTaskDefinition.cs') (Join-Path $PSScriptRoot 'OtaCore.cs') (Join-Path $PSScriptRoot 'OtaClient.cs') (Join-Path $PSScriptRoot 'OtaTransaction.cs') (Join-Path $PSScriptRoot 'OtaBundleTransaction.cs') (Join-Path $PSScriptRoot 'OtaBootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw '客户端构建失败。' }
 Write-Output $output
 # 升级器独立链接全部共用原语，替换采集器时不加载正在替换的程序集。
+# 定时任务直接启动升级器，必须使用 Windows 子系统，避免每轮检查分配可见控制台。
 $updater = Join-Path $outputRoot 'CodexQuotaUpdater.exe'
-$sources = @('QuotaPrototype.cs','QuotaClient.cs','ResidentProcess.cs','ResidentSession.cs','ResidentCollector.cs','ResidentTaskDefinition.cs','OtaCore.cs','OtaClient.cs','OtaTransaction.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
-& $compiler /nologo /codepage:65001 /optimize+ /platform:x64 /target:exe /main:OtaUpdater /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Xml.dll ('/out:' + $updater) $metadata $sources
+$sources = @('QuotaPrototype.cs','QuotaClient.cs','ResidentProcess.cs','ResidentSession.cs','ResidentCollector.cs','ResidentTaskDefinition.cs','OtaCore.cs','OtaClient.cs','OtaTransaction.cs','OtaBundleTransaction.cs','OtaBootstrap.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& $compiler /nologo /codepage:65001 /optimize+ /platform:x64 /target:winexe /main:OtaUpdater /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Xml.dll /reference:System.Management.dll ('/out:' + $updater) $metadata $sources
 if ($LASTEXITCODE -ne 0) { throw '升级器构建失败。' }
 Write-Output $updater
+
+# 固定启动器与升级器均为Windows子系统，定时执行不分配控制台；启动器不参加在线替换。
+$bootstrap=Join-Path $outputRoot 'CodexQuotaBootstrap.exe'
+& $compiler /nologo /codepage:65001 /optimize+ /platform:x64 /target:winexe /main:OtaBootstrap /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Xml.dll /reference:System.Management.dll ('/out:'+$bootstrap) $metadata $sources
+if($LASTEXITCODE -ne 0){throw '固定启动器构建失败。'}
+Write-Output $bootstrap

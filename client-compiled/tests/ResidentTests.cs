@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -39,6 +39,15 @@ public static class ResidentTests
         public Dictionary<string, object> Collect() { return inner.Collect(); }
         /// <summary>真实合成进程回收后注入未知状态。参数：无。返回：固定异常。</summary>
         public void Dispose() { inner.Dispose(); throw new InvalidOperationException("process_tree_cleanup_failed"); }
+    }
+    /// <summary>同时模拟账号切换与清理失败。参数：无。返回：仅供隔离回归的会话。</summary>
+    private sealed class FailedCollectionCleanup : IResidentSession {
+        private readonly ManualResetEvent fault = new ManualResetEvent(false);
+        public WaitHandle Faulted { get { return fault; } }
+        /// <summary>模拟三方身份不一致。参数：无。返回：不返回报告。</summary>
+        public Dictionary<string, object> Collect() { throw new InvalidOperationException("ownership_mismatch"); }
+        /// <summary>模拟清理无法确认。参数：无。返回：固定清理异常。</summary>
+        public void Dispose() { fault.Dispose(); throw new InvalidOperationException("process_tree_cleanup_failed"); }
     }
     /// <summary>模拟首轮成功但立即空闲故障的会话。参数：合成会话。返回：早退事件包装器。</summary>
     private sealed class EarlyFault : IResidentSession {
@@ -150,12 +159,13 @@ public static class ResidentTests
                 }
                 return 0;
             }
-            if (mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
+            if (mode == "cleanup-primary" || mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
                 string root = args[1]; var waits = new List<int>(); int created = 0;
                 Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE", mode == "protocol-rpc" ? mode : "reuse");
                 using (var stop = new ManualResetEvent(false)) {
                     Func<ResidentBudget, IResidentSession> factory = delegate(ResidentBudget budget) {
-                        created++; if (mode == "backoff") throw new InvalidOperationException("fixture_init_failure");
+                        created++; if (mode == "cleanup-primary") return new FailedCollectionCleanup();
+                        if (mode == "backoff") throw new InvalidOperationException("fixture_init_failure");
                         // 前两轮模拟未登录，随后模拟上游故障，最后恢复正常账号与额度。
                         if (mode == "recover") Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE",
                             created <= 2 ? "signed-out" : created <= 4 ? "temporary-rpc" : "reuse");
@@ -169,6 +179,17 @@ public static class ResidentTests
                         using (var held = new FileStream(Path.Combine(root, ".collector.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                             outcome = ResidentCollector.RunCore(root, 5, false, stop, factory, wait, 3);
                     } else outcome = ResidentCollector.RunCore(root, 5, args.Length > 2 && args[2] == "resume", stop, factory, wait, mode == "early-fault" ? 100 : 3);
+                    if (mode == "cleanup-primary") {
+                        string log = File.ReadAllText(Path.Combine(root, "logs", "report.log"));
+                        Check(log.Contains("primary_error=ownership_mismatch"), "cleanup_masked_original_error");
+                        var pause = Json.DeserializeObject(File.ReadAllText(Path.Combine(root, "resident.paused.json"))) as Dictionary<string, object>;
+                        Check(Convert.ToString(pause["cleanup_details"]).Contains("primary_error=ownership_mismatch"), "pause_lost_diagnostic");
+                        var unsafeError = new ResidentCleanupException(new InvalidOperationException("secret@example.invalid token=CANARY"), "cleanup_stage=fixture", null);
+                        Check(!unsafeError.LogDetails.Contains("CANARY") && !unsafeError.LogDetails.Contains("example.invalid"), "cleanup_leaked_original_text");
+                        var rpcError = new ResidentCleanupException(new QuotaRpcException("account/read", QuotaPrototype.Obj("code", -32603, "message", "Unauthorized: secret@example.invalid")), "cleanup_stage=fixture", null);
+                        Check(rpcError.LogDetails.Contains("rpc_method=account/read") && rpcError.LogDetails.Contains("rpc_code=-32603") && !rpcError.LogDetails.Contains("example.invalid"), "cleanup_lost_safe_rpc");
+                        Check(created == 1 && Convert.ToInt32(outcome["exit_code"]) == 2, "cleanup_restarted_unknown_tree");
+                    }
                     outcome["created"] = created; outcome["waits"] = waits; Console.WriteLine(Json.Serialize(outcome));
                     return 0;
                 }

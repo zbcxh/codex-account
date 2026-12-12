@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -110,12 +110,15 @@ public static class OtaCore
         foreach (Match match in Regex.Matches(manifest, pair)) if (!seen.Add(Json.Deserialize<string>(match.Groups[1].Value))) throw new InvalidOperationException("ota_duplicate_field");
         var m = Json.Deserialize<Dictionary<string, object>>(manifest);
         string[] fields = { "protocol", "release_seq", "version", "platform", "min_updater", "filename", "sha256", "size", "issued_at", "expires_at", "key_id" };
+        bool bundle = Object.Equals(QuotaClient.Get(m,"protocol"),2);
+        if(bundle) fields = new List<string>(fields) { "updater_filename", "updater_sha256", "updater_size" }.ToArray();
         if (seen.Count != fields.Length) throw new InvalidOperationException("ota_bad_manifest");
         foreach (string name in fields) if (!seen.Contains(name)) throw new InvalidOperationException("ota_bad_manifest");
         foreach (string name in new[] { "protocol", "release_seq", "min_updater", "size", "issued_at", "expires_at" }) { if (!(m[name] is int || m[name] is long)) throw new InvalidOperationException("ota_bad_type"); QuotaClient.Integer(m[name], 0, 9007199254740991); }
         long seq = Convert.ToInt64(m["release_seq"]), size = Convert.ToInt64(m["size"]), issued = Convert.ToInt64(m["issued_at"]), expiry = Convert.ToInt64(m["expires_at"]);
         // 固定协议与平台，不允许清单协商算法或越过本地回滚保护。
-        if (Convert.ToInt64(m["protocol"]) != 1 || Convert.ToInt64(m["min_updater"]) != 1 || seq <= floor || size < 1 || size > 20 * 1024 * 1024 || issued > now + 120 || expiry <= now || expiry <= issued || QuotaClient.String(m, "key_id") != QuotaClient.String(trust, "key_id") || QuotaClient.String(m, "platform") != "win-x64" || QuotaClient.String(m, "filename") != "CodexQuotaCollector.exe" || !Regex.IsMatch(QuotaClient.String(m, "sha256") ?? "", "\\A[a-f0-9]{64}\\z") || !Regex.IsMatch(QuotaClient.String(m, "version") ?? "", "\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z")) throw new InvalidOperationException("ota_bad_manifest");
+        if (Convert.ToInt64(m["protocol"]) != (bundle?2:1) || Convert.ToInt64(m["min_updater"]) != (bundle?2:1) || seq <= floor || size < 1 || size > 20 * 1024 * 1024 || issued > now + 120 || expiry <= now || expiry <= issued || QuotaClient.String(m, "key_id") != QuotaClient.String(trust, "key_id") || QuotaClient.String(m, "platform") != "win-x64" || QuotaClient.String(m, "filename") != "CodexQuotaCollector.exe" || !Regex.IsMatch(QuotaClient.String(m, "sha256") ?? "", "\\A[a-f0-9]{64}\\z") || !Regex.IsMatch(QuotaClient.String(m, "version") ?? "", "\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z")) throw new InvalidOperationException("ota_bad_manifest");
+        if(bundle && (!(m["updater_size"] is int || m["updater_size"] is long) || QuotaClient.Integer(m["updater_size"],1,20*1024*1024)<1 || QuotaClient.String(m,"updater_filename")!="CodexQuotaUpdater.exe" || !Regex.IsMatch(QuotaClient.String(m,"updater_sha256")??"", "\\A[a-f0-9]{64}\\z"))) throw new InvalidOperationException("ota_bad_manifest");
         return m;
     }
     /// <summary>流式校验包，超限立即停止。参数：输入流、目标路径及已验证清单。返回：无。</summary>
@@ -155,6 +158,47 @@ public static class OtaTasks
             return xml;
         } finally { foreach (object obj in new[] { running, task, folder, service }) if (obj != null && Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj); }
     }
+    /// <summary>读取唯一独立升级时间触发的实际周期。参数：根及任务XML。返回：1至1440整数分钟。</summary>
+    public static int PollingMinutes(string root, string xml) {
+        Validate(root, xml, true); var doc = WindowsQuotaTaskStore.Parse(xml);
+        var triggers = doc.SelectNodes("/*[local-name()='Task']/*[local-name()='Triggers']/*[local-name()='TimeTrigger']");
+        if (triggers.Count != 1) throw new InvalidOperationException("ota_polling_trigger_unknown");
+        var interval = triggers[0].SelectSingleNode("*[local-name()='Repetition']/*[local-name()='Interval']");
+        if (interval == null || triggers[0].SelectSingleNode("*[local-name()='Repetition']/*[local-name()='Duration']") != null) throw new InvalidOperationException("ota_polling_trigger_unknown");
+        double value = System.Xml.XmlConvert.ToTimeSpan(interval.InnerText).TotalMinutes;
+        if (value < 1 || value > 1440 || value != Math.Floor(value)) throw new InvalidOperationException("ota_polling_interval_invalid");
+        return (int)value;
+    }
+    /// <summary>纯XML调整独立领取周期，保留主体权限及禁用状态。参数：根、冻结XML及分钟。返回：目标XML。</summary>
+    public static string WithPollingMinutes(string root, string xml, int minutes) {
+        if (minutes < 1 || minutes > 1440) throw new InvalidOperationException("ota_polling_interval_invalid");
+        if (PollingMinutes(root, xml) == minutes) return xml;
+        var doc = WindowsQuotaTaskStore.Parse(xml);
+        var trigger = doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Triggers']/*[local-name()='TimeTrigger']");
+        trigger.SelectSingleNode("*[local-name()='Repetition']/*[local-name()='Interval']").InnerText = "PT" + minutes + "M";
+        var start = trigger.SelectSingleNode("*[local-name()='StartBoundary']");
+        if (start == null) throw new InvalidOperationException("ota_polling_trigger_unknown");
+        start.InnerText = DateTime.Now.AddMinutes(minutes).ToString("yyyy-MM-dd'T'HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+        return doc.OuterXml;
+    }
+    /// <summary>核验冻结定义后更新独立升级器任务，不启用或启动。参数：任务名、根、原XML、目标XML。返回：无，漂移或读回不符拒绝。</summary>
+    public static void ReplacePollingTask(string name, string root, string expected, string next) {
+        Validate(root, expected, true); Validate(root, next, true);
+        object service = null, folder = null, task = null, registered = null;
+        try {
+            service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")); Call(service,"Connect",BindingFlags.InvokeMethod);
+            folder = Call(service,"GetFolder",BindingFlags.InvokeMethod,"\\"); task = Call(folder,"GetTask",BindingFlags.InvokeMethod,name);
+            if ((string)Call(task,"Xml",BindingFlags.GetProperty) != expected) throw new InvalidOperationException("ota_task_changed");
+            var doc = WindowsQuotaTaskStore.Parse(expected);
+            string logon = doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Principals']/*[local-name()='Principal']/*[local-name()='LogonType']").InnerText;
+            registered = Call(folder,"RegisterTask",BindingFlags.InvokeMethod,name,next,6,System.Security.Principal.WindowsIdentity.GetCurrent().User.Value,null,logon == "S4U" ? 2 : 3,null);
+            string actual = (string)Call(registered,"Xml",BindingFlags.GetProperty); Validate(root,actual,true);
+            if (PollingMinutes(root,actual) != PollingMinutes(root,next)) throw new InvalidOperationException("ota_polling_readback_failed");
+            var beforeEnabled = doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']");
+            var afterEnabled = WindowsQuotaTaskStore.Parse(actual).SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']");
+            if ((beforeEnabled == null || beforeEnabled.InnerText != "false") != (afterEnabled == null || afterEnabled.InnerText != "false")) throw new InvalidOperationException("ota_polling_enabled_changed");
+        } finally { foreach (object item in new[] {registered,task,folder,service}) if(item != null && Marshal.IsComObject(item)) Marshal.FinalReleaseComObject(item); }
+    }
     /// <summary>检查任务唯一动作与同用户身份，兼容调度服务省略默认最低权限。参数：根、XML、是否升级器。返回：无。</summary>
     public static void Validate(string root, string xml, bool updater)
     {
@@ -168,6 +212,6 @@ public static class OtaTasks
         if (principalId == null || context == null || principalId.Value != context.Value || (updater && level != null && level.InnerText != "LeastPrivilege")) throw new InvalidOperationException("ota_task_identity");
         if (nodes.Count != 1 || nodes[0].LocalName != "Exec" || user == null || user.InnerText != WindowsIdentity.GetCurrent().User.Value || logon == null || (logon.InnerText != "S4U" && logon.InnerText != "InteractiveToken")) throw new InvalidOperationException("ota_task_identity");
         var command = nodes[0].SelectSingleNode("*[local-name()='Command']"); var arg = nodes[0].SelectSingleNode("*[local-name()='Arguments']");
-        if (command == null || !String.Equals(command.InnerText, OtaCore.PathIn(root, updater ? "bin/CodexQuotaUpdater.exe" : "bin/CodexQuotaCollector.exe"), StringComparison.OrdinalIgnoreCase) || arg == null || (updater ? arg.InnerText != "--apply" : arg.InnerText != "--run" && arg.InnerText != "--resident")) throw new InvalidOperationException("ota_task_action");
+        if (command == null || (!String.Equals(command.InnerText, OtaCore.PathIn(root, updater ? "bin/CodexQuotaUpdater.exe" : "bin/CodexQuotaCollector.exe"), StringComparison.OrdinalIgnoreCase) && !(updater && OtaBundleSupport.Pinned(root) && String.Equals(command.InnerText,OtaCore.PathIn(root,"bin/CodexQuotaBootstrap.exe"),StringComparison.OrdinalIgnoreCase))) || arg == null || (updater ? arg.InnerText != "--apply" : arg.InnerText != "--run" && arg.InnerText != "--resident")) throw new InvalidOperationException("ota_task_action");
     }
 }

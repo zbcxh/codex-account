@@ -19,7 +19,7 @@ $work=Join-Path $env:TEMP ('quota-package-'+[Guid]::NewGuid().ToString('N'))
 $archiveName='codex-quota-client-'+$Version+'-'+$BuildId+'.zip'
 $target=Join-Path $release $archiveName
 $scripts=@('Install.cmd','Start-Install.ps1','Install-Mode.Core.ps1','Install-Pairing.Core.ps1','Install-Client.ps1','Install-ResidentMode.ps1','Install-OtaSupport.ps1','Install-OtaSupport.Core.ps1','ota.production.trust.json','README.txt')
-$sources=@('QuotaPrototype.cs','QuotaClient.cs','ResidentProcess.cs','ResidentSession.cs','ResidentCollector.cs','ResidentTaskDefinition.cs','OtaCore.cs','OtaClient.cs','OtaTransaction.cs','build.ps1','package.ps1')+$scripts
+$sources=@('QuotaPrototype.cs','QuotaClient.cs','ResidentProcess.cs','ResidentSession.cs','ResidentCollector.cs','ResidentTaskDefinition.cs','OtaCore.cs','OtaClient.cs','OtaTransaction.cs','OtaBundleTransaction.cs','OtaBootstrap.cs','build.ps1','package.ps1')+$scripts
 $lock=$null;$pending=$null;$pendingDigest=$null
 try {
     # 分发仅允许固定正式公钥三个公开字段，防止误将测试根、私钥或运行配置混入安装包。
@@ -59,13 +59,13 @@ try {
     if($LASTEXITCODE -ne 0){throw '构建失败，保留原安装包。'}
     $files=@()
     foreach($name in $scripts){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage;$files+=$name}
-    foreach($name in @('CodexQuotaCollector.exe','CodexQuotaUpdater.exe')){
+    foreach($name in @('CodexQuotaCollector.exe','CodexQuotaUpdater.exe','CodexQuotaBootstrap.exe')){
         $exe=Join-Path $build $name
         $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
         if($info.FileVersion -ne ($Version+'.0') -or $info.ProductVersion -ne ($Version+'+'+$BuildId)){throw '程序版本或构建编号不一致。'}
         Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'bin');$files+=('bin/'+$name)
     }
-    $manifest=[ordered]@{version=$Version;build=$BuildId;collector_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant();source_commit=$revision;source_dirty=($changes.Count -gt 0);source_hashes=$sourceHashes;validation='build-identity-whitelist-sha256';files=@()}
+    $manifest=[ordered]@{version=$Version;build=$BuildId;collector_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant();updater_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaUpdater.exe') -Algorithm SHA256).Hash.ToLowerInvariant();bootstrap_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaBootstrap.exe') -Algorithm SHA256).Hash.ToLowerInvariant();source_commit=$revision;source_dirty=($changes.Count -gt 0);source_hashes=$sourceHashes;validation='build-identity-whitelist-sha256';files=@()}
     foreach($name in $files){$manifest.files+=@{path=$name;sha256=(Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash.ToLowerInvariant()}}
     [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'),($manifest|ConvertTo-Json -Depth 6),(New-Object Text.UTF8Encoding($false)))
     Add-Type -AssemblyName System.IO.Compression

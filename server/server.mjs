@@ -981,42 +981,51 @@ async function handleAccountHidden(req, res, pathname, method) {
   return send(res, 200, { ok: true, account_id: accountId, hidden: method === 'POST' });
 }
 
-/** 功能：处理管理员OTA列表、可信发布和定向任务；参数：HTTP对象及路径，发布含原始清单和签名，任务含设备ID数组和序号；返回值：安全元数据或逐设备结果，列表success_reported_at为安装后匹配版本摘要的成功上报Unix秒或null。 */
+/** 功能：处理管理员OTA列表、可信发布和定向任务；参数：HTTP对象及路径，发布含原始清单和签名，任务含设备ID数组、序号及可选recover布尔值（缺省false），polling含machine_id或null与interval_minutes（1至1440，单台null继承）；返回值：安全元数据或逐设备结果，列表success_reported_at为安装后匹配版本摘要的成功上报Unix秒或null。 */
 async function handleOta(req,res,pathname) {
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
   if(pathname==='/api/ota/list')return send(res,200,{ok:true,...ota.list(true)});
   const body=JSON.parse((await readBody(req,res,16384))||'{}');
   // 异步等待后再次核验当前口令，防止轮换期间旧请求继续创建任务。
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
+  if(pathname==='/api/ota/polling'){
+    const id=body.machine_id??null;
+    if(id!==null&&(!Number.isSafeInteger(id)||id<1))return send(res,400,{error:'bad_ota_polling_machine'});
+    if(id!==null&&security.canViewDevice&&!security.canViewDevice(id))return send(res,403,{error:'permission_denied'});
+    if(id!==null&&(!Q.machineById.get(id)||deviceMerge.isMerged(id)))return send(res,404,{error:'unknown_machine'});
+    try{return send(res,200,{ok:true,polling_config:ota.polling.set(id,body.interval_minutes)});}catch{return send(res,400,{error:'bad_ota_polling_interval'});}
+  }
   if(pathname==='/api/ota/releases'){
     if(!otaPublicKey||!otaArtifacts||!CFG.otaKeyId)return send(res,409,{error:'ota_trust_not_configured'});
-    try{const manifest=verifyManifest(body,otaPublicKey,nowSec(),CFG.otaKeyId);const artifact=verifyOtaArtifact(manifest);fs.closeSync(artifact.fd);return send(res,200,{ok:true,release:ota.publish(body,otaPublicKey,CFG.otaKeyId)});}
+    try{const manifest=verifyManifest(body,otaPublicKey,nowSec(),CFG.otaKeyId);const artifact=verifyOtaArtifact(manifest);fs.closeSync(artifact.fd);if(manifest.protocol===2){const updater=verifyOtaArtifact(manifest,'updater');fs.closeSync(updater.fd);}return send(res,200,{ok:true,release:ota.publish(body,otaPublicKey,CFG.otaKeyId)});}
     catch{return send(res,400,{error:'bad_ota_release'});}
   }
-  if(!Array.isArray(body.machine_ids)||body.machine_ids.length<1||body.machine_ids.length>100||new Set(body.machine_ids).size!==body.machine_ids.length||body.machine_ids.some(id=>!Number.isSafeInteger(id)||id<1)||!Number.isSafeInteger(body.release_seq)||body.release_seq<1)return send(res,400,{error:'bad_ota_request'});
+  if((body.recover!==undefined&&typeof body.recover!=='boolean')||!Array.isArray(body.machine_ids)||body.machine_ids.length<1||body.machine_ids.length>100||new Set(body.machine_ids).size!==body.machine_ids.length||body.machine_ids.some(id=>!Number.isSafeInteger(id)||id<1)||!Number.isSafeInteger(body.release_seq)||body.release_seq<1)return send(res,400,{error:'bad_ota_request'});
   // 多设备下发再次逐项校验服务端可见性，不能通过手工提交隐藏设备编号越权。
   if(security.canViewDevice&&body.machine_ids.some(id=>!security.canViewDevice(id)))return send(res,403,{error:'permission_denied'});
   // 每台设备独立给出确定结果；客户端重试同版本只领取原任务，不造成重复替换。
-  const results=body.machine_ids.map(id=>{const machine=Q.machineById.get(id);if(!machine||deviceMerge.isMerged(id))return {machine_id:id,error:'unknown_machine'};try{return {machine_id:id,job:ota.create(id,machine.client_id,body.release_seq)};}catch{return {machine_id:id,error:'ota_not_eligible'};}});
+  const results=body.machine_ids.map(id=>{const machine=Q.machineById.get(id);if(!machine||deviceMerge.isMerged(id))return {machine_id:id,error:'unknown_machine'};try{return {machine_id:id,job:ota.create(id,machine.client_id,body.release_seq,body.recover??false)};}catch{return {machine_id:id,error:'ota_not_eligible'};}});
   return send(res,200,{ok:true,results});
 }
-/** 功能：核验固定目录中签名清单绑定的程序；参数：已验签清单；返回值：持有只读句柄的程序，调用方负责关闭。 */
-function verifyOtaArtifact(manifest){
+/** 功能：核验固定目录中签名清单绑定的程序；参数：已验签清单及固定产物枚举（缺省collector）；返回值：持有只读句柄的程序，调用方负责关闭。 */
+function verifyOtaArtifact(manifest,artifact='collector'){
+  if(!['collector','updater'].includes(artifact)||artifact==='updater'&&manifest.protocol!==2)throw Error('bad_artifact');
+  const digest=artifact==='updater'?manifest.updater_sha256:manifest.sha256,size=artifact==='updater'?manifest.updater_size:manifest.size;
   if(!otaArtifacts)throw Error('ota_artifacts_missing');
-  const target=path.join(otaArtifacts,manifest.sha256+'.exe');
+  const target=path.join(otaArtifacts,digest+'.exe');
   if(fs.realpathSync(otaArtifacts)!==path.resolve(otaArtifacts)||fs.realpathSync(target)!==target||fs.lstatSync(target).isSymbolicLink())throw Error('ota_artifact_link');
   const fd=fs.openSync(target,'r');
-  try{const stat=fs.fstatSync(fd);if(!stat.isFile()||stat.size!==manifest.size||stat.size>20*1024*1024)throw Error('bad_artifact_size');const hash=crypto.createHash('sha256'),buffer=Buffer.alloc(65536);let position=0;
+  try{const stat=fs.fstatSync(fd);if(!stat.isFile()||stat.size!==size||stat.size>20*1024*1024)throw Error('bad_artifact_size');const hash=crypto.createHash('sha256'),buffer=Buffer.alloc(65536);let position=0;
     // 固定上界、同一句柄流式核验，避免路径复开与超大内存分配。
     while(position<stat.size){const count=fs.readSync(fd,buffer,0,Math.min(buffer.length,stat.size-position),position);if(!count)throw Error('artifact_truncated');hash.update(buffer.subarray(0,count));position+=count;}
-    if(hash.digest('hex')!==manifest.sha256)throw Error('bad_artifact_hash');return {fd,size:stat.size};
+    if(hash.digest('hex')!==digest)throw Error('bad_artifact_hash');return {fd,size:stat.size};
   }catch(error){fs.closeSync(fd);throw error;}
 }
 /** 功能：以设备令牌授权并流式下载本设备任务程序；参数：HTTP对象与任务路径；返回值：有界二进制响应或安全错误。 */
 function handleOtaDownload(req,res,pathname){
   const machine=Q.machineByToken.get(String(req.headers['x-quota-token']??''));if(!machine||deviceMerge.isMerged(machine.machine_id))return send(res,401,{error:'bad_token'});
   let artifact;
-  try{const job=ota.download(machine.machine_id,machine.client_id,pathname.split('/').pop());if(!job)return send(res,404,{error:'unknown_ota_job'});artifact=verifyOtaArtifact(JSON.parse(job.manifest));}
+  try{const parts=pathname.split('/'),updater=parts[parts.length-1]==='updater';const job=ota.download(machine.machine_id,machine.client_id,parts[updater?parts.length-2:parts.length-1]);if(!job)return send(res,404,{error:'unknown_ota_job'});const manifest=verifyManifest(job,otaPublicKey,nowSec(),CFG.otaKeyId);artifact=verifyOtaArtifact(manifest,updater?'updater':'collector');}
   catch{return send(res,404,{error:'ota_artifact_unavailable'});}
   res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.size,'cache-control':'no-store','x-content-type-options':'nosniff'});
   const stream=fs.createReadStream('',{fd:artifact.fd,autoClose:true,start:0,end:artifact.size-1,highWaterMark:65536});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
@@ -1118,7 +1127,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/mcp') return await handleAccountMcp(req, res, accountMcpToken, lookupAccountDevices, readBody, send);
     // 读取闸门：配对/上报这两个写入接口不受限，否则新机器永远接不上。
     const isClientWrite = req.method === 'POST' && ['/api/pair', '/api/report', '/api/client/reporting-ack', '/api/client/migration-proof', '/api/client/migration-validate', '/api/client/migration-ack', '/api/client/ota/poll', '/api/client/ota/ack'].includes(pathname);
-    if (req.method === 'GET' && /^\/api\/client\/ota\/download\/[a-f0-9-]{36}$/.test(pathname)) return handleOtaDownload(req,res,pathname);
+    if (req.method === 'GET' && /^\/api\/client\/ota\/download\/[a-f0-9-]{36}(?:\/updater)?$/.test(pathname)) return handleOtaDownload(req,res,pathname);
     // 默认构建与版本构建均须开放登录静态资源；业务API继续受旧读取闸门及人员鉴权保护。
     if (READ_GATE && !req.userSessionAuthorized && !isClientWrite && !(req.method === 'GET' && !pathname.startsWith('/api/')) && !isLoopback(remote) && !ipReadAllowed(remote) && !browserBindings.status(browserToken(req.headers.cookie)).online) {
       return denyRead(pathname, res, remote);
@@ -1132,7 +1141,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/(revoke|reveal|devices|delete)$/.test(pathname))) {
       return await handleSecurity(req,res,pathname);
     }
-    if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases'].includes(pathname)) return await handleOta(req,res,pathname);
+    if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases','/api/ota/polling'].includes(pathname)) return await handleOta(req,res,pathname);
     if (req.method === 'POST' && ['/api/history-cleanup/policy','/api/history-cleanup/save','/api/history-cleanup/preview','/api/history-cleanup/execute'].includes(pathname)) {
       return await handleHistoryCleanup(req,res,pathname);
     }
@@ -1208,9 +1217,9 @@ const server = http.createServer(async (req, res) => {
       }
       const machine = Q.machineByToken.get(String(req.headers['x-quota-token'] ?? ''));
       if (!machine || deviceMerge.isMerged(machine.machine_id)) return send(res, 401, { error: 'bad_token' });
-      // 可选installed携带版本与SHA256，返回对应签名信封；sync_only仅同步能力不领取任务，旧客户端缺省保持兼容。
+      // 可选installed携带采集器版本与SHA256，双程序另含bundle_protocol、updater_version、updater_sha256；independent_poll=1且本次bundle_protocol=2才领取双程序任务，独立poll记录updater_reported_at（Unix秒），polling_status确认实际任务周期，响应polling_config下发期望值，不更新额度在线时间；sync_only不领取，旧客户端兼容。
       if (pathname === '/api/client/ota/poll') {
-        try { ota.capability(machine.machine_id,machine.client_id,body.capability);const installed_release=ota.installedRelease(body.capability,body.installed);return send(res,200,{ok:true,installed_release,job:body.sync_only===true||installed_release?null:ota.claim(machine.machine_id,machine.client_id)}); }
+        try { ota.capability(machine.machine_id,machine.client_id,body.capability);if(body.capability?.independent_poll===1)ota.polling.observe(machine.machine_id,body.polling_status);ota.observeRuntime(machine.machine_id,machine.client_id,body.capability,body.installed);const installed_release=ota.installedRelease(body.capability,body.installed);return send(res,200,{ok:true,polling_config:ota.polling.forClient(machine.machine_id),installed_release,job:body.sync_only===true||installed_release?null:ota.claim(machine.machine_id,machine.client_id,body.capability?.independent_poll===1,body.capability?.bundle_protocol??0)}); }
         catch {return send(res,400,{error:'bad_ota_capability'});}
       }
       if (pathname === '/api/client/ota/ack') {

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -18,7 +18,7 @@ public sealed class OtaHttpFixture : IDisposable
     public Dictionary<string, object> Job;
     public byte[] Artifact;
     public bool Replay, Redirect, Slow;
-    public int Downloads, Polls;
+    public int Downloads, Polls; public bool IndependentPoll;
     public Exception Failure;
     /// <summary>启动环回临时端口。参数：合成任务与包。返回：实例。</summary>
     public OtaHttpFixture(Dictionary<string, object> job, byte[] artifact) { Job = job; Artifact = artifact; listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port; worker = new Thread(Serve); worker.IsBackground = true; worker.Start(); }
@@ -33,7 +33,7 @@ public sealed class OtaHttpFixture : IDisposable
             if (expect) { byte[] interim = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n"); stream.Write(interim, 0, interim.Length); }
             char[] body = new char[length]; int got = 0; while (got < length) { int read = reader.Read(body, got, length - got); if (read == 0) throw new Exception("fixture_truncated"); got += read; }
             byte[] result; string status = "200 OK", headers = "";
-            if (path == "/api/client/ota/poll") { Polls++; result = Encoding.UTF8.GetBytes(OtaCore.Json.Serialize(QuotaPrototype.Obj("ok", true, "job", Job, "replay", Replay))); }
+            if (path == "/api/client/ota/poll") { var request=OtaCore.Json.Deserialize<Dictionary<string,object>>(new string(body)); var cap=request["capability"] as Dictionary<string,object>; IndependentPoll=(cap.ContainsKey("independent_poll") && Object.Equals(cap["independent_poll"],1)); Polls++; result = Encoding.UTF8.GetBytes(OtaCore.Json.Serialize(QuotaPrototype.Obj("ok", true, "job", Job, "replay", Replay))); }
             else if (path.StartsWith("/api/client/ota/download/", StringComparison.Ordinal)) { Downloads++; if (Slow) Thread.Sleep(1000); result = Artifact; if (Redirect) { status = "302 Found"; headers = "Location: http://example.invalid/never-contact\r\n"; result = new byte[0]; } }
             else if (path == "/api/client/ota/ack") result = Encoding.ASCII.GetBytes("{\"ok\":true}");
             else throw new Exception("fixture_wrong_path_" + path);
@@ -111,18 +111,23 @@ public static class OtaTests
     /// <summary>通过真实环回 HTTP 验证领取、验签、下载与固定任务边界。参数：临时父目录、临时密钥及根。返回：无。</summary>
     private static void HttpPolls(string parent, RSACryptoServiceProvider rsa, Dictionary<string, object> trust)
     {
-        foreach (string scenario in new[] { "valid", "foreign_path", "replayed", "redirect" }) {
+        foreach (string scenario in new[] { "valid", "foreign_path", "replayed", "redirect", "independent", "legacy_recovery" }) {
             string root = Path.Combine(parent, "http_" + scenario); QuotaClient.PrivateDirectory(root, root); QuotaClient.PrivateDirectory(root, Path.Combine(root, "bin"));
             File.WriteAllText(Path.Combine(root, "bin/CodexQuotaCollector.exe"), "old synthetic collector"); QuotaClient.Atomic(root, Path.Combine(root, "ota.trust.json"), OtaCore.Json.Serialize(trust));
             byte[] bytes = Encoding.UTF8.GetBytes("new synthetic collector"); long now = OtaCore.Now();
             var m = QuotaPrototype.Obj("protocol", 1, "release_seq", 4, "version", "1.0.0", "platform", "win-x64", "min_updater", 1, "filename", "CodexQuotaCollector.exe", "sha256", Hash(bytes), "size", bytes.Length, "issued_at", now - 10, "expires_at", now + 600, "key_id", "temporary_test");
             string raw = OtaCore.Json.Serialize(m), id = Guid.NewGuid().ToString("D");
             var job = QuotaPrototype.Obj("job_id", id, "client_id", "synthetic_client", "machine_id", "synthetic_machine", "seq", 4, "manifest", raw, "signature", Sign(rsa, raw), "download_path", scenario == "foreign_path" ? "http://foreign.invalid/evil" : "/api/client/ota/download/" + id);
+            if (scenario == "independent" || scenario == "legacy_recovery") { job["recover"]=1; File.WriteAllText(Path.Combine(root,"resident.paused.json"),"synthetic pause"); }
             using (var fixture = new OtaHttpFixture(job, bytes)) {
                 fixture.Replay = scenario == "replayed"; fixture.Redirect = scenario == "redirect";
                 var config = QuotaPrototype.Obj("client_id", "synthetic_client", "server_url", fixture.Url, "task_name", "SyntheticTask"); var env = new OtaTestEnvironment();
-                OtaClient.Poll(root, config, env); var state = OtaClient.State(root);
+                OtaClient.Poll(root, config, env, scenario == "independent"); var state = OtaClient.State(root);
                 if (scenario == "valid") { if (QuotaClient.String(state, "phase") != "verified" || fixture.Downloads != 1 || env.Starts != 1 || !Object.Equals(state["was_running"], false)) throw new Exception("poll_valid"); assertions++; OtaClient.Poll(root, config, env); if (fixture.Downloads != 1 || fixture.Polls != 1) throw new Exception("poll_duplicate_download"); assertions++; }
+                else if (scenario == "independent") {
+                    if (!fixture.IndependentPoll || env.Starts != 0 || fixture.Downloads != 1 || !Object.Equals(state["recover"],true)
+                        || QuotaClient.String(state,"pause_hash") != OtaCore.Hash(Path.Combine(root,"resident.paused.json")) || !File.Exists(Path.Combine(root,"resident.paused.json"))) throw new Exception("independent_poll_requires_report_or_started_self"); assertions++;
+                }
                 else { if (env.Starts != 0 || (scenario != "redirect" && fixture.Downloads != 0) || File.Exists(Path.Combine(root, "ota/candidate.exe"))) throw new Exception("poll_invalid_" + scenario); assertions++; }
                 if (File.ReadAllText(Path.Combine(root, "bin/CodexQuotaCollector.exe")) != "old synthetic collector") throw new Exception("poll_replaced_in_collector"); assertions++;
             }

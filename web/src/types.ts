@@ -18,14 +18,17 @@ export type CodeKind='single'|'timed'|'permanent';
 export interface PairCode {id:number;name:string;kind:CodeKind;status:string;starts_at:number;expires_at:number|null;uses:number;last_used_at:number|null;revoked_at:number|null;can_reveal?:boolean}
 export type ActionKind='account-status'|'alias'|'label'|'period'|'default-period'|'code'|'revoke'|'bootstrap'|'hide'|'remove-alias';
 export interface Action {kind:ActionKind;target?:Record<string,unknown>}
-/** 功能：描述服务端验签通过的发布元数据；参数：列表响应；返回值：发布序号、固定平台、可信根及Unix秒有效期。 */
-export interface OtaRelease {release_seq:number;version:string;platform:string;key_id:string;expires_at:number}
+/** 功能：描述服务端验签通过的发布元数据；参数：列表响应；返回值：发布序号、固定平台、可信根及Unix秒有效期；protocol缺省兼容单程序，protocol 2绑定升级器固定文件、摘要、字节数及最低升级器协议。 */
+export interface OtaRelease {release_seq:number;version:string;platform:string;key_id:string;expires_at:number;protocol?:1|2;updater_filename?:string;updater_sha256?:string;updater_size?:number;min_updater?:number}
 /** 功能：描述当前设备已上报的可信升级能力；参数：列表响应；返回值：绑定设备身份、最高接受序号与本机可信根。 */
-export interface OtaCapability {machine_id:number;client_id:string;seq:number;key_id:string}
-/** 功能：描述设备升级任务；参数：列表响应；返回值：任务阶段、安全错误码及Unix秒更新时间，不表示真实额度已送达。 */
-export interface OtaJob {job_id:string;machine_id:number;client_id:string;seq:number;state:string;error:string|null;updated_at:number;success_reported_at?:number|null}
-/** 功能：描述管理员升级列表；参数：管理员列表接口响应；返回值：已验签发布、任务及设备能力。 */
-export interface OtaList {ok:boolean;releases:OtaRelease[];jobs:OtaJob[];capabilities:OtaCapability[]}
+/** 功能：描述独立领取周期；参数：服务端配置；返回值：分钟、版本、固定错误码及Unix秒，实际未知为null。 */
+export interface OtaPollingConfig {default_interval_minutes:number;version:number;override_interval_minutes:number|null;desired_interval_minutes:number;applied_interval_minutes:number|null;applied_version:number;apply_error:string|null;updated_at:number|null;pending:boolean}
+/** 功能：描述设备可信升级能力；参数：列表响应；返回值：身份绑定的能力及可选升级器版本、摘要、Unix秒运行确认；旧客户端缺省保持未知。 */
+export interface OtaCapability {machine_id:number;client_id:string;seq:number;key_id:string;independent_poll?:number;bundle_protocol?:2|null;updater_version?:string|null;updater_sha256?:string|null;updater_reported_at?:number|null;polling_config?:OtaPollingConfig}
+/** 功能：描述设备升级任务；参数：列表响应；返回值：任务阶段、安全错误码及Unix秒更新时间，recover为0/1恢复意图，不表示真实额度已送达。 */
+export interface OtaJob {job_id:string;machine_id:number;client_id:string;seq:number;state:string;error:string|null;updated_at:number;success_reported_at?:number|null;recover?:number}
+/** 功能：描述管理员升级列表；参数：管理员列表接口响应；返回值：已验签发布、任务、设备能力及可选领取周期默认策略。 */
+export interface OtaList {ok:boolean;releases:OtaRelease[];jobs:OtaJob[];capabilities:OtaCapability[];polling_policy?:{default_interval_minutes:number;version:number}}
 /** 功能：描述批量创建的逐设备结果；参数：管理员任务接口响应；返回值：成功任务或单设备安全错误码。 */
 export interface OtaCreateResponse {ok:boolean;results:{machine_id:number;job?:OtaJob;error?:string}[]}
 

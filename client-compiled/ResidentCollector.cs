@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -89,7 +89,9 @@ public static class ResidentCollector
                 while (!stop.WaitOne(0) && !OtaClient.StopRequested(root)) {
                     bool goodSession = false;
                     try {
-                        using (var session = create(budget)) {
+                        var session = create(budget);
+                        Exception primary = null;
+                        try {
                             while (!stop.WaitOne(0) && !OtaClient.StopRequested(root)) {
                                 var report = session.Collect(); goodSession = true;
                                 // 网络及可靠队列失败不销毁健康官方会话；下一次只按正常周期重试，不进行紧循环。
@@ -104,15 +106,22 @@ public static class ResidentCollector
                                 failures = 0;
                             }
                         }
+                        catch (Exception error) { primary = error; throw; }
+                        finally {
+                            // 显式合并异常，防止 IDisposable 的清理错误覆盖账号切换或 RPC 的原始诊断。
+                            try { session.Dispose(); }
+                            catch (Exception cleanup) { throw new ResidentCleanupException(primary, "cleanup_stage=collector", cleanup); }
+                        }
                     } catch (Exception error) {
                         failures = Math.Min(failures + 1, 3);
                         string code = error is InvalidOperationException ? error.Message : "resident_session_failed";
                         if (code.Length > 64 || !System.Text.RegularExpressions.Regex.IsMatch(code, "^[a-z_]+$")) code = "resident_session_failed";
                         var rpc = error as QuotaRpcException;
-                        QuotaClient.Log(root, rpc == null ? code : code + " " + rpc.LogDetails);
+                        var cleanupFailure = error as ResidentCleanupException;
+                        QuotaClient.Log(root, cleanupFailure != null ? code + " " + cleanupFailure.LogDetails : rpc == null ? code : code + " " + rpc.LogDetails);
                         if (code == "process_tree_cleanup_failed") {
                             // 清理未知不属于可重试故障，立即暂停以免旧树与新树叠加。
-                            QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", code, "consecutive_failures", failures)));
+                            QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", code, "consecutive_failures", failures, "cleanup_details", cleanupFailure == null ? "unavailable" : cleanupFailure.LogDetails)));
                             return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
                         }
                         bool protocolError = rpc != null && rpc.IsProtocolError;

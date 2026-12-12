@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
@@ -12,6 +12,22 @@ public interface IResidentSession : IDisposable
     /// <summary>重新校验当前账号并采集额度。参数：无。返回：未发送的核验报告。</summary>
     Dictionary<string, object> Collect();
     WaitHandle Faulted { get; }
+}
+
+/// <summary>保留清理前错误及固定分项诊断。参数：原始错误、固定诊断与清理错误。返回：不含原始异常正文的清理异常。</summary>
+internal sealed class ResidentCleanupException : InvalidOperationException {
+    internal string LogDetails { get; private set; }
+    /// <summary>绑定原始故障和清理阶段。参数：原始错误、固定字段、清理异常。返回：固定错误码异常。</summary>
+    internal ResidentCleanupException(Exception primary, string details, Exception cleanup)
+        : base("process_tree_cleanup_failed", cleanup) {
+        string code = primary == null ? "none" : primary is InvalidOperationException ? primary.Message : "resident_session_failed";
+        if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^[a-z_]{1,64}$")) code = "resident_session_failed";
+        var rpc = primary as QuotaRpcException;
+        var previous = cleanup as ResidentCleanupException;
+        // 无原始故障的内层只提供分项，避免重复的 primary_error=none 覆盖外层真实原因。
+        LogDetails = (primary == null ? "" : "primary_error=" + code) + (rpc == null ? "" : " " + rpc.LogDetails)
+            + (previous == null ? "" : " " + previous.LogDetails) + " " + details;
+    }
 }
 
 /// <summary>持续排空有界标准流并复用唯一官方会话。参数：程序、预算及超时。返回：独立校验的报告。</summary>
@@ -51,7 +67,10 @@ public sealed class ResidentSession : IResidentSession
             }
             if (clock.ElapsedMilliseconds >= startupTimeout) throw new InvalidOperationException("rpc_timeout");
             budget.EnterSteady();
-        } catch { Dispose(); throw; }
+        } catch (Exception primary) {
+            try { Dispose(); } catch (Exception cleanup) { throw new ResidentCleanupException(primary, "cleanup_stage=startup", cleanup); }
+            throw;
+        }
     }
     /// <summary>创建后台排空或监测线程。参数：入口。返回：已启动线程。</summary>
     private static Thread Background(ThreadStart action) { var thread = new Thread(action) { IsBackground = true }; thread.Start(); return thread; }
@@ -158,12 +177,19 @@ public sealed class ResidentSession : IResidentSession
     public void Dispose() {
         lock (gate) { if (disposed) return; disposed = true; }
         stopping.Set(); failed.Set(); ready.Set();
-        bool cleaned = true;
-        try { if (process != null) process.Dispose(); } catch { cleaned = false; }
+        Exception cleanupError = null;
+        // 监控器先停止，避免会话进程退出时的资源枚举竞态掩盖采集故障。
+        if (monitor != null && monitor != Thread.CurrentThread) monitor.Join(5000);
+        try { if (process != null) process.Dispose(); } catch (Exception error) { cleanupError = error; }
         foreach (var thread in new[] { reader, errors, monitor }) if (thread != null && thread != Thread.CurrentThread) thread.Join(5000);
-        // 未结束线程仍可能引用等待句柄；正常会话终止后才能释放，防止后台异常逃逸。
-        bool ended = (reader == null || !reader.IsAlive) && (errors == null || !errors.IsAlive) && (monitor == null || !monitor.IsAlive);
+        bool readerEnded = reader == null || !reader.IsAlive;
+        bool errorsEnded = errors == null || !errors.IsAlive;
+        bool monitorEnded = monitor == null || !monitor.IsAlive;
+        // 未结束线程仍可能引用等待句柄；只有线程全部结束后才能释放。
+        bool ended = readerEnded && errorsEnded && monitorEnded;
         if (ended) { ready.Dispose(); failed.Dispose(); stopping.Dispose(); }
-        if (!cleaned || !ended) throw new InvalidOperationException("process_tree_cleanup_failed");
+        if (cleanupError != null || !ended) throw new ResidentCleanupException(null,
+            "cleanup_stage=session process_confirmed=" + (cleanupError == null ? "1" : "0") + " reader_ended=" + (readerEnded ? "1" : "0")
+            + " errors_ended=" + (errorsEnded ? "1" : "0") + " monitor_ended=" + (monitorEnded ? "1" : "0"), cleanupError);
     }
 }

@@ -39,10 +39,11 @@ const folder=process.argv[1],keys=crypto.generateKeyPairSync('rsa',{modulusLengt
 const bytes=Buffer.from('synthetic executable - never execute'),sha256=crypto.createHash('sha256').update(bytes).digest('hex');
 fs.writeFileSync(path.join(folder,'public.pem'),keys.publicKey.export({type:'spki',format:'pem'}));
 fs.writeFileSync(path.join(folder,sha256+'.exe'),bytes);
+const updater=Buffer.from('synthetic updater - never execute'),updater_sha256=crypto.createHash('sha256').update(updater).digest('hex');fs.writeFileSync(path.join(folder,updater_sha256+'.exe'),updater);
 const now=Math.floor(Date.now()/1000);
 /** 功能：使用临时私钥签发合成发布；参数：覆盖字段；返回值：原始清单与签名。 */
 function envelope(extra={}){const manifest=JSON.stringify({protocol:1,release_seq:2,version:'2.0.0',platform:'win-x64',min_updater:1,filename:'CodexQuotaCollector.exe',sha256,size:bytes.length,issued_at:now-1,expires_at:now+3600,key_id:'fixture',...extra});return {manifest,signature:crypto.sign('RSA-SHA256',Buffer.from(manifest),keys.privateKey).toString('base64')};}
-console.log(JSON.stringify({good:envelope(),next:envelope({release_seq:3,version:'3.0.0'}),wrongId:envelope({key_id:'untrusted'}),expired:envelope({expires_at:now-1}),sha256}));
+console.log(JSON.stringify({good:envelope(),next:envelope({release_seq:3,version:'3.0.0'}),wrongId:envelope({key_id:'untrusted'}),expired:envelope({expires_at:now-1}),sha256,bundle:envelope({protocol:2,release_seq:4,version:'4.0.0',min_updater:2,updater_filename:'CodexQuotaUpdater.exe',updater_sha256,updater_size:updater.length}),updater_sha256}));
 """
         fixture = json.loads(subprocess.check_output([args.node, '-e', fixture_script, str(folder)], text=True, encoding='utf-8', timeout=30))
         with socket.socket() as sock:
@@ -110,6 +111,20 @@ console.log(JSON.stringify({good:envelope(),next:envelope({release_seq:3,version
             api('/api/client/ota/poll', {'capability': cap}, token='synthetic-wrong-token', expected=401)
             api('/api/client/ota/poll', {}, token=old['token'], expected=400)
             check('有效设备能力初始无任务', api('/api/client/ota/poll', {'capability': cap}, token=first['token'])['job'] is None)
+            api('/api/ota/polling', {'machine_id': None, 'interval_minutes': 15}, expected=403)
+            api('/api/ota/polling', {'machine_id': None, 'interval_minutes': 0}, administrator=True, expected=400)
+            api('/api/ota/polling', {'machine_id': None, 'interval_minutes': 15}, administrator=True)
+            api('/api/ota/polling', {'machine_id': first['machine_id'], 'interval_minutes': 3}, administrator=True)
+            independent_cap = {**cap, 'independent_poll': 1}
+            config_poll = api('/api/client/ota/poll', {'capability': independent_cap, 'polling_status': None}, token=first['token'])
+            check('独立首次联系允许未知实际周期并下发设备覆盖', config_poll['polling_config']['interval_minutes'] == 3)
+            version = config_poll['polling_config']['version']
+            api('/api/client/ota/poll', {'capability': independent_cap, 'polling_status': {'version': version, 'interval_minutes': 3}, 'sync_only': True}, token=first['token'])
+            polling_cap = next(c for c in api('/api/ota/list', {}, administrator=True)['capabilities'] if c['machine_id'] == first['machine_id'])
+            check('实际任务确认与期望一致才显示生效', not polling_cap['polling_config']['pending'] and polling_cap['polling_config']['applied_interval_minutes'] == 3)
+            api('/api/ota/polling', {'machine_id': first['machine_id'], 'interval_minutes': None}, administrator=True)
+            inherited = api('/api/client/ota/poll', {'capability': independent_cap}, token=first['token'])
+            check('取消覆盖后继承全局领取周期', inherited['polling_config']['interval_minutes'] == 15)
             installed = json.loads(fixture['good']['manifest'])
             sync = api('/api/client/ota/poll', {'capability': cap, 'installed': {'version': installed['version'], 'sha256': installed['sha256']}, 'sync_only': True}, token=first['token'])
             check('手动安装匹配清单只返回签名不领取任务', sync['installed_release'] == fixture['good'] and sync['job'] is None)
@@ -136,6 +151,23 @@ console.log(JSON.stringify({good:envelope(),next:envelope({release_seq:3,version
             api(claimed['download_path'], token=first['token'], expected=404)
             denied = api('/api/ota/jobs', {'machine_ids': [first['machine_id']], 'release_seq': 2}, administrator=True)['results'][0]
             check('成功后拒绝相同序号重建和下载', denied['error'] == 'ota_not_eligible')
+            api('/api/ota/releases', fixture['bundle'], administrator=True)
+            rejected = api('/api/ota/jobs', {'machine_ids': [first['machine_id']], 'release_seq': 4}, administrator=True)['results'][0]
+            check('protocol2 拒绝无固定启动器能力设备', rejected['error'] == 'ota_not_eligible')
+            bundle_cap = {**cap, 'release_seq': 2, 'independent_poll': 1, 'bundle_protocol': 2}
+            api('/api/client/ota/poll', {'capability': bundle_cap}, token=first['token'])
+            bundle_job = api('/api/ota/jobs', {'machine_ids': [first['machine_id']], 'release_seq': 4}, administrator=True)['results'][0]['job']
+            check('旧能力联系不擦能力且本次无bundle不能领取', api('/api/client/ota/poll', {'capability': cap}, token=first['token'])['job'] is None)
+            bundle_claim = api('/api/client/ota/poll', {'capability': bundle_cap}, token=first['token'])['job']
+            check('protocol2 独立本次能力可领取', bundle_claim['job_id'] == bundle_job['job_id'])
+            api(bundle_claim['download_path'] + '/updater', token=other['token'], expected=404)
+            updater_bytes = api(bundle_claim['download_path'] + '/updater', token=first['token'], binary=True)
+            check('升级器固定路由双文件鉴权及摘要', hashlib.sha256(updater_bytes).hexdigest() == fixture['updater_sha256'])
+            check('双程序保持原采集器下载路径', api(bundle_claim['download_path'], token=first['token'], binary=True) == original)
+            updater_path = folder / (fixture['updater_sha256'] + '.exe')
+            updater_path.write_bytes(b'corrupt')
+            api(bundle_claim['download_path'] + '/updater', token=first['token'], expected=404)
+            check('每次下载重新核验升级器字节', True)
             print(f'PASS OTA HTTP 隔离集成共 {passed} 项；未执行下载字节、未操作正式数据或计划任务。', flush=True)
         finally:
             # 只停止本次持有句柄的临时服务，绝不扫描或终止其他Node进程。

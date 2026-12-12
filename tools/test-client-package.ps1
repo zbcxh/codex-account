@@ -39,7 +39,7 @@ try {
     $zip=[IO.Compression.ZipFile]::OpenRead($archive)
     try{
         $entries=@($zip.Entries|ForEach-Object {$_.FullName})
-        if($entries.Count -ne 13 -or $entries -notcontains 'ota.production.trust.json' -or $entries -notcontains 'Install-Pairing.Core.ps1' -or $entries -notcontains 'Install-Mode.Core.ps1' -or $entries -notcontains 'Install-OtaSupport.Core.ps1' -or @($entries|Where-Object {$_ -match '(config|token|TestDriver|\.cs$)'}).Count){throw '白名单或依赖不符'}
+        if($entries.Count -ne 14 -or $entries -notcontains 'bin/CodexQuotaBootstrap.exe' -or $entries -notcontains 'ota.production.trust.json' -or $entries -notcontains 'Install-Pairing.Core.ps1' -or $entries -notcontains 'Install-Mode.Core.ps1' -or $entries -notcontains 'Install-OtaSupport.Core.ps1' -or @($entries|Where-Object {$_ -match '(config|token|TestDriver|\.cs$)'}).Count){throw '白名单或依赖不符'}
         $reader=[IO.StreamReader]::new($zip.GetEntry('manifest.json').Open())
         try{$manifest=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
         if($manifest.build -ne $buildId -or -not $manifest.source_dirty -or -not $manifest.source_hashes){throw '缺少真实构建或源码身份'}
