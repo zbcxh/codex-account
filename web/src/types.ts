@@ -4,7 +4,8 @@ export interface QuotaWindow {kind:string;label:string;minutes:number|null;used_
 export interface Reporting {default_interval_minutes?:number;actual_known?:boolean;applied_interval_minutes:number;desired_interval_minutes:number;override_interval_minutes:number|null;pending:boolean;apply_error?:string|null;version?:number}
 /** 功能：账号关联设备；参数：服务端账号快照；返回值：设备显示信息及该账号最后接收报告的秒时间，旧接口可缺省。 */
 export interface Member {machine_id:number;label:string;stale:string;age_sec:number|null;last_reported_at?:number|null}
-export interface QuotaEntity {account_id:string|null;display_name?:string|null;owner?:string|null;plan_type:string|null;windows:QuotaWindow[];collected_at:number|null;balance:string|null;has_credits:boolean|null;unlimited:boolean|null;hit_limit?:string|null;source?:string|null}
+/** 功能：定义额度实体及管理员暂估标记；参数：快照；返回值：quota_manual_reset可选含Unix秒reset_at及审计request_id，不代表官方成功采集。 */
+export interface QuotaEntity {quota_manual_reset?:{reset_at:number;request_id:string};account_id:string|null;display_name?:string|null;owner?:string|null;plan_type:string|null;windows:QuotaWindow[];collected_at:number|null;balance:string|null;has_credits:boolean|null;unlimited:boolean|null;hit_limit?:string|null;source?:string|null}
 /** 功能：设备读模型；参数：服务端快照；返回值：设备状态与对应最新报告的采集器元数据，旧接口缺省或未知为空。 */
 export interface Machine extends QuotaEntity {deleted_at?:number|null;owned?:boolean;account_redacted?:boolean;device_profile?:DeviceProfile;machine_id:number;client_id:string;label:string;hostname:string|null;last_ip?:string|null;ip_location?:IpLocation;last_ok_at:number|null;online_since?:number|null;age_sec:number|null;stale:string;online_window_sec:number;has_report:boolean;account_known:boolean;account_hidden?:boolean;cli_version:string|null;collector_version?:string|null;collector_build?:string|null;collector_sha256?:string|null;reporting:Reporting;skew_sec:number|null}
 /** 功能：最近来源IP的归属地；参数：服务端设备快照可选字段；返回值：状态及可空的国家、省、市、运营商，不代表物理位置。 */

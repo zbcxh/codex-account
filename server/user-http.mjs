@@ -34,8 +34,8 @@ function routePermission(path,method){
  return null;
 }
 
-/** 功能：包装现有服务，统一人员会话、操作权限与返回数据范围；参数：依赖包含账号监控与重置卡领域实例、旧配对鉴权、HTTP读写及MCP查询；返回值：请求包装器、兼容鉴权与响应投影。 */
-export function createUserHttp({accountMonitor,resetCards,access,legacySecurity,readBody,send,source,lookup,secureRequest=req=>Boolean(req.socket.encrypted)}){
+/** 功能：包装现有服务，统一人员会话、操作权限与返回数据范围；参数：账号监控、重置卡、quotaReset人工重置领域、sendQuotaReset群发送回调、鉴权及HTTP依赖；返回值：请求包装器、兼容鉴权与响应投影。 */
+export function createUserHttp({accountMonitor,resetCards,quotaReset,sendQuotaReset,access,legacySecurity,readBody,send,source,lookup,secureRequest=req=>Boolean(req.socket.encrypted)}){
  const context=new AsyncLocalStorage();
  const attempts=new Map();
 
@@ -78,6 +78,7 @@ export function createUserHttp({accountMonitor,resetCards,access,legacySecurity,
  function requireMenu(user,path){
   let keys=[];
   if(path==='/api/state'||path==='/api/accounts'||path.startsWith('/api/account-status/'))keys=['overview','accounts','devices','mapping','ota'];
+  else if(path.startsWith('/api/account-quota-reset/'))keys=['accounts'];
   else if(path.startsWith('/api/account/'))keys=['mapping','accounts'];
   else if(path.startsWith('/api/machine/'))keys=['devices'];
   else if(path.startsWith('/api/ota/'))keys=['ota'];
@@ -112,9 +113,22 @@ export function createUserHttp({accountMonitor,resetCards,access,legacySecurity,
  /** 功能：设置或清除人员会话Cookie；参数：响应、令牌及HTTPS状态；返回值：无。 */
  function cookie(res,token,secure){res.setHeader('Set-Cookie',`codex_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token?43200:0}${secure?'; Secure':''}`);}
 
- /** 功能：处理人员认证、账号监控、重置卡和账号设备归属管理及用户删除；参数：请求、响应与上下文，DELETE /api/users/:id正文须含确认用户名；返回值：是否已完成响应，删除返回deleted_user_id且等待正文后重验权限。 */
+ /** 功能：处理认证及账号设备管理；参数：请求、响应与上下文，人工全量重置POST含Unix秒reset_at，apply另需preview_token、request_id和confirmation；返回值：是否响应，重置结果含影响数量及群推送状态，等待正文后重验系统管理员。 */
  async function handle(req,res,value){
   const {path}=value;
+  if(['/api/account-quota-reset/preview','/api/account-quota-reset/apply'].includes(path)&&req.method==='POST'){
+   let user=requireRequest();if(!user.is_admin)throw denied('system_administrator_required');
+   const input=await body(req,res);user=requireRequest();if(!user.is_admin)throw denied('system_administrator_required');
+   if(path.endsWith('/preview')){send(res,200,quotaReset.preview(input.reset_at,user.id));return true;}
+   const result=quotaReset.apply(input,user);
+   // 已落库的操作不重复执行或群发；推送失败与额度重置结果分别返回。
+   send(res,200,await quotaReset.notify(result.request_id,sendQuotaReset));return true;
+  }
+  if(path.startsWith('/api/account-quota-reset/status/')&&req.method==='GET'){
+   const user=requireRequest();if(!user.is_admin)throw denied('system_administrator_required');
+   const result=quotaReset.status(decodeURIComponent(path.slice('/api/account-quota-reset/status/'.length)));
+   send(res,result?200:404,result??{error:'quota_reset_not_found'});return true;
+  }
   if(path==='/api/auth/session'&&req.method==='GET'){
    const user=current();send(res,200,{initialized:access.initialized(),user,permissions:PERMISSIONS,menus:user?access.listMenus(user):[]});return true;
   }

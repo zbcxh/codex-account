@@ -16,6 +16,7 @@ import { ServerMigration, migrationProof } from './server-migration.mjs';
 import { HistoryCleanup } from './history-cleanup.mjs';
 import { withAccountDeviceReportTimes } from './account-device-times.mjs';
 import { AccountRecords } from './account-records.mjs';
+import {AccountQuotaReset} from './account-quota-reset.mjs';
 import { DeviceMerge } from './device-merge.mjs';
 import { Ota, verifyManifest } from './ota.mjs';
 import {onlineWindowSeconds,isReportOnline,REPORT_GRACE_SECONDS} from './online-status.mjs';
@@ -230,8 +231,9 @@ const userAccess = new UserAccess(db);
 const wecomRouting = new WecomRouting(db,{access:userAccess,keyPath:CFG.db+'.wecom-key',sendGroup:sendWecomAlert});
 const deviceCountAlerts = new DeviceCountAlerts(db);
 const resetCards = new ResetCards(db);
+const quotaReset = new AccountQuotaReset(db);
 const accountMonitor = new AccountMonitor(db);
-const userHttp = createUserHttp({accountMonitor,resetCards,access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
+const userHttp = createUserHttp({accountMonitor,resetCards,quotaReset,sendQuotaReset:content=>sendWecomAlert(content,'manual_quota_reset'),access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
   secureRequest:req=>Boolean(req.socket.encrypted||(CFG.trustLoopbackProxy&&req.headers['x-forwarded-proto']==='https')),
   source:req=>{const remote=requestSource(req,CFG.trustLoopbackProxy);return remote!==null&&(CFG.trustLoopbackProxy||ipAllowed(remote))?remote:null;}});
 const security = userHttp.security;
@@ -471,6 +473,8 @@ function handleReport(req, res, body, machine, remote) {
       base.unlimited, base.hit_limit, base.source_seq, body.collector_version ?? null, body.collector_build ?? null, body.collector_sha256?.toLowerCase() ?? null);
   }
   resetCards.observe(base.account_id,base.source==='app_server'&&body.reset_cards!==undefined?resetObservation:undefined,reportId,collectedAt,reportedAt);
+  // 只有重置时间之后的官方成功采集接管人工暂估，历史补传不改人工恢复状态。
+  if(base.source==='app_server')quotaReset.observe(base.account_id,collectedAt,reportedAt);
   accountMonitor.observe(base.account_id,base.source==='app_server'&&body.account_monitor!==undefined?monitorObservation:undefined,reportId,collectedAt,reportedAt);
   // 隐藏由管理员主动恢复，上报与迟到补传不能解除隐藏。
 
@@ -814,7 +818,7 @@ function withDisplayName(list, aliases) {
 /**
  * 功能描述：生成面板主状态，并返回默认周期与每台设备的实际在线窗口。
  * 参数：req 为 HTTP 请求；res 为 HTTP 响应。
- * 返回值：写入账号分组、机器状态、映射及刷新时效的 HTTP JSON 响应；设备ip_location为缓存国家、省市、运营商或内网/未知状态，账号关联设备的 last_reported_at 为该账号最后上报秒时间；accounts.reset_cards为官方数量及待接管人工补录摘要（含official_available_count、manual_pending_count），account_monitor为账号监控字段，未知值为null。
+ * 返回值：账号、设备及映射快照；账号quota_manual_reset可选含Unix秒reset_at和request_id，双窗口暂估100%不改变原采集时间或在线状态；reset_cards保持官方及补录数量，account_monitor保持原监控；设备IP归属地及账号设备last_reported_at仍为原值。
  */
 function handleState(req, res) {
   const serverNow = nowSec();
@@ -827,7 +831,7 @@ function handleState(req, res) {
       ...m, account_hidden: true, account_id: null, account_known: false, plan_type: null,
       balance: null, has_credits: null, unlimited: null, hit_limit: null, windows: [],
     } : m);
-  const accounts = withAccountDeviceReportTimes(db, withDisplayName(buildAccountGroups(machines, serverNow), aliases)).map(account=>({...account,reset_cards:resetCards.summary(account.account_id),account_monitor:accountMonitor.describe(account.account_id)}));
+  const accounts = withAccountDeviceReportTimes(db, withDisplayName(buildAccountGroups(machines, serverNow), aliases)).map(account=>quotaReset.project({...account,reset_cards:resetCards.summary(account.account_id),account_monitor:accountMonitor.describe(account.account_id)}));
   return send(res, 200, {
     server_now: serverNow,
     stale_green_sec: onlineWindowSeconds(reporting.policy().default_interval_minutes),
