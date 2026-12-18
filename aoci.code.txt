@@ -22,9 +22,9 @@ build.ps1[XV6T]: F:编译同构建身份的采集器升级器及固定启动器 
 test-client.py[TR5M]: F:通过合成RPC和临时HTTP验证可靠上报及脱敏日志 | R:code:client-compiled/TestDriver.cs,code:client-compiled/QuotaClient.cs,code:client-compiled/tests/FakeAppServer.cs | A:--driver、--client | S:仅合成DPAPI与临时状态；双模式错误日志检查邮箱令牌及换行不泄露
 QuotaPrototype.cs[IN8L]: F:提供只读RPC、身份校验及账号额度重置卡活动归一化 | R:code:client-compiled/QuotaClient.cs | A:Collect、Normalize、Endpoint、Request、QuotaRpcException | S:三方身份一致才上报；活动业务错误降级未知；卡ID按账号哈希；计数传十进制文本；只回收自有树
 Install-ResidentMode.ps1[OV7S]: F:持锁安装采集器及可选固定启动器并恢复原采集 | R:code:client-compiled/Install-OtaSupport.Core.ps1,code:client-compiled/ResidentTaskDefinition.cs | A:Apply、Start、ResumeAfterInstall、BundledOtaDirectory | S:包有Bootstrap才迁移，旧包兼容；显式Start停止核验单轮常驻等锁30秒；保身份周期；漂移及活动OTA拒绝；读回后归档终态
-ResidentCollector.cs[AR8S]: F:持生命周期锁调度常驻上报并合并采集与清理故障 | R:code:client-compiled/ResidentSession.cs,code:client-compiled/QuotaClient.cs,code:client-compiled/OtaClient.cs | A:Run、RunCore、ResidentRetry、ResidentTaskStore | S:登录及可重试RPC按5/15/30分钟重试；协议三次暂停；清理未知立即暂停且保留原始故障和分项到日志及暂停证据；完整健康周期才清零
-ResidentProcess.cs[RP8M]: F:约束整树资源并以实际退出读回确认自有会话回收 | R:code:client-compiled/ResidentSession.cs | A:ResidentBudget、ResidentProcess、ResidentUsage、Dispose | S:CPU1至10%及提交300到200MiB；绑定后恢复；回收须根退出且Job归零，分别最多10秒；终止失败不单独判失败，查询未知拒绝；分项诊断不含原始正文
-ResidentSession.cs[IN8S]: F:复用stdio采集并保留清理原始异常与进程确认诊断 | R:code:client-compiled/ResidentProcess.cs,code:client-compiled/QuotaPrototype.cs | A:IResidentSession、Collect、Dispose、ResidentCleanupException | S:空账号提前退出；可选业务错误降级；先停监控；线程全退才释放事件；清理未知不重建；process_confirmed仅进程回收无异常为1；前因仅固定码及脱敏RPC
+ResidentCollector.cs[AR8S]: F:持生命周期锁调度常驻采集并分级处理回收故障 | R:code:client-compiled/ResidentSession.cs,code:client-compiled/QuotaClient.cs,code:client-compiled/OtaClient.cs | A:Run、RunCore、ResidentRetry、ResidentTaskStore | S:登录RPC按5/15/30分钟退避；进程确认后线程收尾至多三次，未知树立即暂停；保留原故障及清理分项；完整健康周期才清零
+ResidentProcess.cs[RP8M]: F:约束整树资源并有界核验自有会话回收 | R:code:client-compiled/ResidentSession.cs | A:ResidentBudget、ResidentProcess、ResidentUsage、Dispose | S:CPU1至10%及提交300到200MiB；回收须根退出且Job归零；查询短暂未知在10秒内重读，最终未知拒绝；不只凭终止API返回判失败
+ResidentSession.cs[IN8S]: F:复用stdio采集并传播回收确认和原始故障 | R:code:client-compiled/ResidentProcess.cs,code:client-compiled/QuotaPrototype.cs | A:IResidentSession、Collect、Dispose、ResidentCleanupException | S:空账号提前退出；可选业务错误降级；先停监控；线程全退才释放事件；ProcessConfirmed仅进程回收无异常及可信内层传播；诊断不泄露原文
 ResidentTaskDefinition.cs[OW7T]: F:核验同用户任务并纯XML双向转换常驻和周期模式 | R:code:client-compiled/QuotaClient.cs,code:client-compiled/Install-ResidentMode.ps1 | A:Validate、ConvertToResident、ConvertToSingle | S:登录触发器用户名须解析为主体SID，其他或未知身份拒绝；不连接调度服务；单轮使用实际周期；转换不改变禁用设置
 Install-OtaSupport.Core.ps1[OV7M]: F:安装独立升级器与固定启动器并迁移同用户任务 | R:code:client-compiled/OtaBootstrap.cs,code:client-compiled/Install-ResidentMode.ps1 | A:Invoke-OtaSupportInstall、Install-OtaBootstrapSupport、Move-CompletedOtaState | S:两锁及bootstrap锁备份更新，保公钥禁用周期；固定摘要绑定后才迁移动作；旧调用无启动器仍兼容；归档先保验签序号，未决及遗留产物拒绝
 Install-OtaSupport.ps1[OV7T]: F:校验人工公钥并绑定正式任务边界安装OTA支持 | R:code:client-compiled/Install-OtaSupport.Core.ps1,code:client-compiled/OtaCore.cs | A:CollectorPath、UpdaterPath、TrustFile、Apply | S:拒绝测试根；RSA3072；不替换采集器或启用任务；首次信任不能由服务器响应设置
@@ -55,7 +55,7 @@ Vue管理面板部署说明.md[SV6T]: F:说明唯一Vue静态入口、构建和�
 设备配对安全协议.md[SI6T]: F:定义配对核销、密文回查、接入审计和软删 | R:code:server/pairing-security.mjs,code:server/server.mjs | A:配对管理及密钥备份协议 | S:删除撤销并清密文但保留设备令牌及领取审计；密钥独立备份
 账号MCP接入协议.md[SI6T]: F:定义账号状态、额度推荐和设备占用只读MCP | R:code:server/account-mcp.mjs,code:server/server.mjs | A:/api/mcp及/api/account-status | S:独立Bearer；隐藏与不存在同态；推荐须最新完整报告全部窗口明确可用
 账号监控采集协议.md[SO6T]: F:定义只读监控采集字段及系统管理员详情权限 | R:code:server/account-monitor.mjs,code:server/user-http.mjs,code:client-compiled/QuotaPrototype.cs | A:account_monitor及monitor接口 | S:普通用户列表总览省略详情字段，直接读取拒绝；无生成调用不代全局账单审计
-账号记录管理说明.md[SB6T]: F:说明账号额度卡片、隐藏、映射和永久删除 | R:code:server/account-records.mjs | A:账号读模型及删除确认协议 | S:删除旧记录不禁止后续新报告重建；隐藏不被普通报告解除
+账号记录管理说明.md[SB6T]: F:说明账号管理及管理员不再续订过期标记 | R:code:server/account-records.mjs,code:server/account-status.mjs,code:web/src/views/Accounts.vue | A:账号删除及手动过期展示规则 | S:过期集中页签排除原池展示但保原归属；恢复状态回原池；不按时间自动判断或提醒；删除不禁后续新报告重建
 账号设备上报时间说明.md[SD5T]: F:定义账号设备联合聚合的历史上报时间 | R:code:server/account-device-times.mjs | A:last_reported_at为Unix秒或null | S:不能以其他账号心跳替代最后上报
 采集上报周期配置协议.md[SC6T]: F:定义服务端周期下发、实际周期与确认 | R:code:server/reporting-config.mjs,code:server/online-status.mjs,code:client-compiled/QuotaClient.cs | A:reporting_config及reporting-ack | S:确认不产生快照或刷新心跳；期望周期不冒充已生效周期
 采集器构建安装指南.md[SV6M]: F:说明同源打包和本机验收及旧终态归档边界 | R:code:client-compiled/package.ps1,code:client-compiled/Install-ResidentMode.ps1 | A:构建安装和升级验收指南 | S:本机周冰臣先真实安装OTA上报才下发；两锁归档无遗留终态，未决拒绝；保配对周期；普通OTA不更升级器
@@ -63,10 +63,10 @@ Vue管理面板部署说明.md[SV6T]: F:说明唯一Vue静态入口、构建和�
 采集器版本元数据说明.md[SO6T]: F:定义采集器版本、构建和程序摘要报告契约 | R:code:client-compiled/QuotaClient.cs,code:client-compiled/build.ps1,code:server/server.mjs | A:collector_version、collector_build、collector_sha256 | S:设备自报摘要不是可信安装证明；旧客户端字段保持未知
 采集器进程树保护说明.md[SR6T]: F:说明临时app-server自有进程树回收及资源保护 | R:code:client-compiled/QuotaPrototype.cs | A:Windows Job生命周期与清理边界 | S:绑定前仍有启动窗口；BelowNormal不是CPU硬限额
 采集服务器迁移指南.md[SN6T]: F:定义服务器地址迁移证明与配置确认 | R:code:server/server-migration.mjs,code:client-compiled/QuotaClient.cs | A:迁移设置及证明协议 | S:目标须持原设备授权；不降级HTTPS；取消策略不能撤回已保存地址
-重置卡采集与到期提醒说明.md[SB6T]: F:定义官方采集到期提醒及管理员临时补录协议 | R:code:server/reset-cards.mjs,code:server/user-http.mjs | A:reset_cards及manual新增接口 | S:新增张数待更新官方数量接管且历史保留；未知不伪造明细；2天红5天黄
+重置卡采集与到期提醒说明.md[SB6T]: F:定义重置卡采集补录和面板及企微到期提醒规则 | R:code:server/reset-cards.mjs,code:server/reset-card-alerts.mjs,code:server/user-http.mjs | A:reset_cards、manual、群提醒5/2/1天 | S:补录待官方数量接管；面板两档；群每卡每档一次，迟观察只推当前档，专属隐藏名称
 2026-11-28-账号采集详情管理员权限发布记录.md[SV6T]: F:记录采集详情管理员权限云端部署和角色验证证据 | R:code:server/user-http.mjs,code:web/src/components/AccountMonitor.vue,code:docs/云端部署指南.md | A:monitor-admin发布版本、备份及验收限制 | S:角色验证使用云端隔离账号而非真人页面；正式文件摘要一致；程序回退不覆盖数据库
 2026-11-28-面板与设备权限云端发布记录.md[SV6T]: F:记录完整服务发布及设备权限云端验证 | R:code:docs/云端部署指南.md,code:server/user-http.mjs,code:server/user-access.mjs | A:full-service-20261128-r2及备份验收证据 | S:最终46文件全服务包；角色验证为同摘要云端隔离HTTP；正式库只读验迁移；保留用户身份列表配置及旧发布
-采集器一键排查指南.md[SO5T]: F:指导同用户运行只读诊断并回传脱敏报告 | R:code:tools/采集器一键排查.ps1,code:tools/采集器一键排查.cmd | A:解压双击及诊断字段说明 | S:磁盘版本不证明运行进程版本；不执行恢复；权限失败标未核实
+采集器一键排查指南.md[SO5T]: F:指导同用户只读提取暂停原因及停报时间段脱敏报告 | R:code:tools/采集器一键排查.ps1,code:tools/采集器一键排查.cmd | A:解压双击及报告字段说明 | S:当前及上次轮转时间段最多300条；仅事件方法数字码，不含正文；不联网启停或清标记；缺日志非无错
 OTA安装后恢复修复指南.md[SR6T]: F:说明已安装升级器修复适用条件及操作边界 | R:code:tools/一键修复OTA恢复.ps1,code:tools/修复OTA恢复.Core.ps1 | A:同用户解压运行及脱敏报告 | S:仅installed且恢复未尝试；不换采集器配对周期任务；私有备份不分发；任务恢复不等于上报验收
 2026-11-28-采集器1.0.2发布记录.md[SV6T]: F:记录1.0.2正式ZIP摘要签名登记与验证范围 | R:code:client-compiled/package.ps1,code:client-compiled/Install-OtaSupport.Core.ps1,code:docs/OTA安装后恢复修复指南.md | A:版本构建序号3与交付摘要 | S:云管理通道调用发布领域逻辑非网页登录；只签ZIP内同一程序；保旧包及云数据；未下发安装；普通OTA不更独立升级器
 2026-11-28-采集器1.0.3与序号同步发布记录.md[SV6T]: F:记录1.0.3可信发布4及r9完整服务部署验收 | R:code:docs/管理员手动OTA升级指南.md,code:client-compiled/package.ps1,code:server/ota.mjs | A:ZIP及程序摘要与测试证据 | S:同ZIP程序正式签名云管理登记；未下发或真实安装；保旧包数据配置；客户端需1.0.3才同步，面板不伪造
@@ -76,6 +76,7 @@ OTA安装后恢复修复指南.md[SR6T]: F:说明已安装升级器修复适用�
 OTA双程序协议说明.md[SV6T]: F:定义protocol2清单能力双下载和双运行成功证据 | R:code:server/ota.mjs,code:server/server.mjs,code:tools/build-ota-release.mjs | A:bundle_protocol、updater字段及Bundle签发 | S:协议1保留；本次独立能力2才领取；每文件20MiB；同包签发；任务首次安装后匹配runtime持久保留，历史成功不随版本倒退
 账号全量额度重置说明.md[SB6T]: F:定义管理员按官方重置时间恢复未采集账号的暂估协议 | R:code:server/account-quota-reset.mjs,code:web/src/components/AccountQuotaReset.vue | A:preview、apply、status及quota_manual_reset | S:双窗口100%非官方采集；新报告接管；不改卡心跳MCP；群发送至多一次且独立展示结果
 2026-12-12-全量额度重置完整服务发布记录.md[SV6T]: F:记录全量额度重置及群通知完整服务云端发布证据 | R:code:docs/云端部署指南.md,code:docs/账号全量额度重置说明.md | A:full-service-20261212-r1、备份及验证范围 | S:51文件全服务；保库身份配置及原清理策略；公网产物匹配；未真实重置或群发；未安装下发客户端
+2026-12-18-过期账号与重置卡提醒完整服务发布记录.md[SV6T]: F:记录过期页签和卡提醒完整服务上线及数据保留证据 | R:code:docs/云端部署指南.md,code:server/account-status.mjs,code:server/reset-card-alerts.mjs | A:53文件发布、备份及验证范围 | S:原配对逐行一致；清理策略恢复；公网200；未修改真实账号或测试群发；未安装下发客户端
 
 ===D:/zhoubc/projects/tools/codex-accounts/fixtures/===
 exhausted.json[TD3T]: F:提供额度耗尽且次级窗口缺失的输入样本 | R:code:tools/selftest.mjs | A:合成报告 JSON | S:-
@@ -89,11 +90,11 @@ history-cleanup.mjs[DD8T]: F:管理保留策略并预览、事务清理过期完
 online-status.mjs[DH6T]: F:以实际周期及宽限判定成功上报是否在线 | R:code:server/reporting-config.mjs | A:onlineWindowSeconds、isReportOnline | S:未知周期按五分钟；未来时间不标在线
 pairing-security.mjs[DI9S]: F:管理管理员代际、配对加密核销及接入审计和软删 | R:code:server/server.mjs,code:server/browser-bindings.mjs | A:verifyAdmin、generation、createCode、revealCode、redeem、claimedDevices/removeCode | S:持久摘要优先；同身份十分钟重试仍受撤销到期限制；旧设备须原令牌；密钥缺失且有密文拒绝重建；删除精确名称确认，撤销清密文，保留设备令牌及claim；摘要不返回账号IP
 reporting-config.mjs[DC7S]: F:管理默认与设备覆盖周期、真实周期和版本确认 | R:code:server/schema.sql | A:ReportingConfig、validInterval | S:迟到状态不倒退确认版本；相同目标不递增版本；确认不刷新心跳
-schema.sql[PD8T]: F:定义设备、额度快照、账号状态、周期和提醒存储 | R:code:server/server.mjs | A:SQLite表结构及索引 | S:账号状态独立三值枚举；快照含采集器版本；旧库新列由启动补齐；企微Webhook的NULL明确停用
+schema.sql[PD8T]: F:定义设备额度及四值账号状态与周期提醒存储 | R:code:server/server.mjs,code:server/account-status.mjs | A:SQLite表及索引 | S:expired仅手动；旧CHECK由事务迁移；快照含采集器版本；企微Webhook的NULL表示停用
 server-migration.mjs[DN7T]: F:规范迁移地址并管理目标、HMAC 证明和设备确认 | R:code:server/server.mjs,code:client-compiled/QuotaClient.cs | A:ServerMigration、migrationUrl、migrationProof | S:确认只更新迁移状态，不改变心跳或额度；空覆盖继承全局目标
-server.mjs[EG9L]: F:编排采集权限单双程序OTA及人工额度重置投影和群消息 | R:code:server/ota.mjs,code:server/user-http.mjs,code:server/account-quota-reset.mjs,code:server/pairing-security.mjs | A:report、state、OTA publish/download/poll、sendWecomAlert | S:人工暂估仅账号面板，新官方报告同事务接管；不改心跳卡或MCP真实推荐；双产物验同句柄传输；独立运行不刷心跳；启动可能清历史
+server.mjs[EG9L]: F:编排采集鉴权OTA和手动过期状态及群提醒 | R:code:server/ota.mjs,code:server/user-http.mjs,code:server/account-status.mjs,code:server/reset-card-alerts.mjs | A:report、state、account-status、notifyResetCardExpiry | S:每分钟卡提醒需已配群；手动过期不由上报更改；补传不触发OTA；独立轮询不刷新额度心跳；启动可能清历史
 ota.mjs[DV8S]: F:管理单双程序可信升级及独立领取和双运行成功证据 | R:code:server/server.mjs,code:server/ota-polling.mjs | A:Ota、observeRuntime、installedRelease、create、claim、list | S:协议2本次独立能力2才领取；安装后升级器确认按任务持久保留；采集新上报共同证明成功；不刷新心跳；旧七列任务兼容，序号单调
-account-mcp.mjs[II7S]: F:鉴权并分派账号状态、可用额度、推荐与未占用只读工具 | R:code:server/server.mjs | A:handleAccountMcp、hasUsableQuota | S:独立Bearer至少32字符；拒绝Origin；单JSON-RPC；仅白名单工具；全部窗口比例已知可用才推荐
+account-mcp.mjs[II7S]: F:鉴权并分派含手动过期筛选的账号只读工具 | R:code:server/server.mjs | A:handleAccountMcp、hasUsableQuota | S:独立Bearer至少32字符；拒绝Origin；单JSON-RPC；仅固定工具；全部窗口明确可用才推荐
 browser-bindings.mjs[DI8S]: F:持久管理浏览器读取凭证并按设备身份及实际在线状态授权 | R:code:server/server.mjs,code:server/online-status.mjs,code:server/pairing-security.mjs | A:BrowserBindings、browserToken、bindingCookie、handleBrowserBindings | S:明文仅写安全Cookie，数据库存摘要；口令代际变更立即拒绝旧凭证；绑定不替代管理鉴权或撤销既有IP读取
 proxy-source.mjs[IS7T]: F:规范请求来源并显式校验本机代理重写的真实IP | R:code:server/server.mjs | A:requestSource | S:默认忽略代理头；代理模式拒绝非回环对端、地址链及回环声明，防止借用本机读取特权
 server.config.json.before-node24[FC5T]: F:留存含管理口令和企微地址的私有服务配置快照 | R:code:server/server.mjs | A:私有恢复材料 | S:非当前运行配置，不得输出凭据或随程序发布
@@ -101,7 +102,7 @@ web-current.before-device-online-20261105-095550.json[OV3T]: F:保存设备在�
 web-current.before-wecom-20261104-152730.json[OV3T]: F:保存企业微信界面更新前的前端选择器回退点 | R:code:server/server.mjs | A:vpn-egress版本目录名 | S:不是生效选择器，不会自动加载
 web-current.before-wecom-diagnostics-20261105-091901.json[OV3T]: F:保存企业微信诊断更新前的前端选择器回退点 | R:code:server/server.mjs | A:wecom版本目录名 | S:不是生效选择器，不会自动加载
 user-access.mjs[DI9M]: F:持久身份授权及账号专属人展示名查询 | R:code:server/user-http.mjs,code:server/wecom-routing.mjs | A:UserAccess、accountOwnerNames、saveUser、setDeviceDeleted | S:名称按配置关联查询且公共池空，不查用户名凭据；升级菜单迁移一次撤销不重授；软删保身份历史上报不清；关联自动可见多人同台；旧多关联不猜归属；管理员全设备；账号权不授设备；ID0绑定代际且编号不复用
-user-http.mjs[MI9M]: F:统一人员数据鉴权及管理员卡补录和全量额度重置接口 | R:code:server/user-access.mjs,code:server/account-quota-reset.mjs,code:server/reset-cards.mjs,code:server/account-monitor.mjs | A:createUserHttp、project、manual、account-quota-reset | S:全量重置仅系统管理员及账号菜单；CSRF和正文后重验；已提交推送结果单独返回；账号权不授设备管理；监控仅管理员
+user-http.mjs[MI9M]: F:统一人员范围与账号设备管理及手动状态鉴权 | R:code:server/user-access.mjs,code:server/account-quota-reset.mjs,code:server/reset-cards.mjs | A:createUserHttp、project、manual、requireRequest | S:状态写入仅系统管理员；正文后再验会话权限；全量重置与补卡仅系统管理员；账号权不授设备管理；监控仅管理员
 wecom-routing.mjs[IM8T]: F:加密企微应用配置并按账号池隔离群发与归属私发 | R:code:server/user-access.mjs,code:server/server.mjs | A:status、save、sendForAccount | S:私有缺配置或失败不回群；逐人发送前重检归属及配置；固定官方主机禁重定向；缺钥不重建；严格成功码；诊断不存正文凭据
 device-count-alerts.mjs[DM7T]: F:持久识别账号三台在线设备阈值并占位提醒 | R:code:server/server.mjs,code:server/wecom-routing.mjs | A:DeviceCountAlerts.check | S:当前账号在线集合按设备去重；低于三台重新布防；事务占位后异步发送；重启及发送不确定不重复投递
 ip-location.mjs[IN7S]: F:按设备IP变化异步查询并持久缓存网络归属地 | R:code:server/server.mjs | A:IpLocations.describe、describeIpLocation | S:固定ipwho.is HTTPS；内网保留地址不外发；四并发三秒16KiB；同IP失败及重启不重试；旧响应不覆盖新IP
@@ -109,6 +110,8 @@ reset-cards.mjs[DB7T]: F:保存官方卡快照及临时增量补录与审计流�
 account-monitor.mjs[DO6T]: F:校验并持久保存账号监控最新白名单快照 | R:code:server/server.mjs | A:AccountMonitor.validate、observe、describe | S:旧客户端缺省不抹除；null未知；迟到不覆盖；凭据路由拒绝；计数十进制字符串
 ota-polling.mjs[DC7T]: F:持久管理独立领取全局设备周期及实际确认 | R:code:server/reporting-config.mjs,code:server/ota.mjs | A:OtaPollingConfig、policy、describe、set、forClient、observe | S:默认5且1至1440整数；单台null继承；同目标不增版本；实际未知null；仅当前版本确认，错误不冒充生效；不写采集策略额度心跳
 account-quota-reset.mjs[DB7S]: F:事务保存全量额度重置暂估和审计及单次群通知 | R:code:server/server.mjs,code:server/user-http.mjs | A:AccountQuotaReset、preview、apply、observe、project、notify | S:五分钟预览绑定人及范围；时间后无采集且未隐藏才处理；旧时间不覆盖新标记；新官方采集永久接管；不写原报告；发送先占位未知不重发
+reset-card-alerts.mjs[DM6T]: F:筛选最新官方可用卡并按5/2/1天档位去重群提醒 | R:code:server/reset-cards.mjs,code:server/server.mjs | A:ResetCardAlerts.check | S:发送前持久占位；跳过已隐藏已删除及缺明细；迟观察只推当前档；专属池群文本不露账号
+account-status.mjs[PD7T]: F:事务迁移旧账号状态约束并增加手动过期枚举 | R:code:server/schema.sql,code:server/server.mjs | A:migrateAccountStatus | S:保留原账号状态及更新时间；已含expired幂等跳过；失败整事务回滚；不推断订阅时间
 
 ===D:/zhoubc/projects/tools/codex-accounts/tools/===
 TemporaryTreeTests.cs[TR5T]: F:使用合成父子进程验证Job Object优先级和回收 | R:code:client-compiled/QuotaPrototype.cs | A:TemporaryTreeTests.Main | S:-
@@ -164,10 +167,10 @@ ResetCardsCollectorTests.cs[TB5T]: F:验证官方卡数量、标识哈希与未�
 test-account-monitor.mjs[TO5T]: F:验证监控持久化、白名单及活动计数日期边界 | R:code:server/account-monitor.mjs | A:Node内存数据库测试 | S:旧报告不倒退；旧客户端不抹除；不连接真实账号
 test-reset-card-collection.mjs[TB5T]: F:验证自动卡快照、观察去重和不完整明细语义 | R:code:server/reset-cards.mjs | A:Node内存数据库测试 | S:缺失卡不记使用；缺省保留null未知；仅合成数据
 test-access-lifecycle.mjs[TI6T]: F:验证MCP期限撤销与配对删除审计保留 | R:code:server/user-access.mjs,code:server/pairing-security.mjs | A:Node内存SQLite测试 | S:仅合成凭据设备；永久令牌不用于网页；删除不删machine和claim
-Verify-LocalOta.Core.ps1[OV7T]: F:编排单设备可信发布登记及安装后限时上报验收 | R:code:tools/Verify-LocalOta.ps1,code:server/ota.mjs | A:Invoke-LocalOtaVerification及注入接口时钟 | S:按client_id唯一匹配；管理写入至多一次；installed后固定60秒收尾，无新在线上报仍失败
+Verify-LocalOta.Core.ps1[OV7T]: F:编排单设备可信登记及安装后成功上报验收 | R:code:tools/Verify-LocalOta.ps1,code:server/ota.mjs | A:Invoke-LocalOtaVerification | S:client_id唯一；写入一次不重试；installed后60秒收尾，跨截止点仍最后核验，避免误超时；无新在线上报失败
 Verify-LocalOta.cmd[OV4T]: F:启动Windows PowerShell本机OTA验证并自动结束窗口 | R:code:tools/Verify-LocalOta.ps1 | A:双击或管理员运行入口、退出码 | S:不自动提权或切换用户；不再pause
-Verify-LocalOta.ps1[OV7S]: F:输入管理员凭据后登记签名版本并核对本机OTA和配置保留 | R:code:tools/Verify-LocalOta.Core.ps1,code:client-compiled/OtaCore.cs | A:ReleaseDirectory、TimeoutMinutes、私有脱敏报告 | S:程序集只加载内存字节避免锁旧EXE；固定HTTPS禁重定向；凭据只内存；原任务须运行且不启用resume；上传拒绝覆盖
-test-local-ota-verification.ps1[TV6T]: F:以八个内存场景验证OTA目标和安装后60秒完成判据 | R:code:tools/Verify-LocalOta.Core.ps1,code:tools/Verify-LocalOta.ps1 | A:Windows PowerShell隔离测试入口 | S:不联网不操作任务；错误身份及未知写入不重试；无新报告失败；禁止LoadFrom占用程序
+Verify-LocalOta.ps1[OV7S]: F:安全输入管理员凭据并登记验收本机OTA和配置保留 | R:code:tools/Verify-LocalOta.Core.ps1,code:client-compiled/OtaCore.cs | A:ReleaseDirectory、TimeoutMinutes、脱敏报告 | S:只内存加载程序集免锁旧EXE；控制台SecureString输入；失败输出固定阶段；固定HTTPS；原任务须运行；凭据只内存；上传拒覆盖
+test-local-ota-verification.ps1[TV6T]: F:以九个内存场景验证OTA及收尾跨截止点回归 | R:code:tools/Verify-LocalOta.Core.ps1,code:tools/Verify-LocalOta.ps1 | A:隔离PowerShell测试 | S:7秒步进跨60秒仍保存成功；错误身份未知写入不重试；无报告失败；不联网或操作任务
 Publish-OtaRelease.Core.ps1[OV7T]: F:编排递增序号预留、同源构建签发及可信登记 | R:code:tools/Publish-OtaRelease.ps1,code:server/ota.mjs | A:Invoke-OtaReleasePublication及注入边界 | S:云端与本地最高号加一；并发冲突停止；写入只请求一次；重读全部清单字段才算成功
 Publish-OtaRelease.cmd[OV4T]: F:启动一键可信版本发布并保留结果窗口 | R:code:tools/Publish-OtaRelease.ps1 | A:双击入口及退出码 | S:固定Windows PowerShell，不自动提权或下发升级
 Publish-OtaRelease.ps1[OV7S]: F:从同源ZIP签发并登记单双程序可信版本 | R:code:client-compiled/package.ps1,code:tools/build-ota-release.mjs,code:tools/Publish-OtaRelease.Core.ps1 | A:Version、Bundle、SigningDirectory、ValidDays、NodePath | S:Bundle显式提取同包升级器核摘要；默认旧协议；外置私钥；固定HTTPS；只登记不下发；原生命令按退出码
@@ -175,7 +178,7 @@ test-publish-ota-package.ps1[TV6T]: F:真实构建同源ZIP并隔离验证单双
 test-publish-ota.ps1[TV6T]: F:验证发布序号、写入不重试及PS5原生进度兼容 | R:code:tools/Publish-OtaRelease.Core.ps1,code:tools/Publish-OtaRelease.ps1 | A:十个内存场景及退出码回归 | S:仅合成接口和临时进程；stderr进度且零退出应通过，非零必须失败
 test-user-device-links.mjs[TI6T]: F:验证设备关联可见列表及软删除恢复持久化 | R:code:server/user-access.mjs | A:Node内存SQLite测试 | S:删除不改设备和人员关联；幂等及恢复验证；只用合成库；多用户同台；迁移不猜多台归属且清除不重建
 采集器一键排查.cmd[OO4T]: F:以Windows PowerShell启动同名诊断并保留退出码及窗口 | R:code:tools/采集器一键排查.ps1 | A:双击入口 | S:ASCII命令加CRLF，使用自身完整基名寻找同名PS1，避免中文码页切换误解析；不提权
-采集器一键排查.ps1[OO6T]: F:只读诊断采集器文件任务进程及OTA并输出脱敏JSON | R:code:client-compiled/OtaClient.cs,code:client-compiled/QuotaClient.cs | A:StateDirectory、OutputDirectory及新增JSON报告 | S:同用户不启停解密联网；枚举与日志码白名单；不导出XML路径凭据；磁盘版本非进程版本；配置摘要内部比较，无权限完整性为null
+采集器一键排查.ps1[OO6S]: F:只读提取暂停及任务和定向停报日志脱敏证据 | R:code:client-compiled/OtaClient.cs,code:client-compiled/QuotaClient.cs | A:StateDirectory、OutputDirectory、IncidentAt | S:不联网解密启停或清标记；前2后24小时当前及轮转日志至多300条；只取固定码方法数字错误；正文及路径不导出；配置摘要内部比较
 test-ota-installed-repair.ps1[TR6T]: F:以临时签名设备和任务替身验证安装后恢复 | R:code:tools/修复OTA恢复.Core.ps1,code:client-compiled/OtaClient.cs | A:BuildDirectory、CorePath及隔离断言 | S:真实共享文件锁验证延清理仍恢复；摘要冲突拒绝；暂停禁用已尝试篡改漂移并发均不写不启；凭据字节保持
 一键修复OTA恢复.cmd[OR4T]: F:以PowerShell启动同名修复脚本并保留退出码 | R:code:tools/一键修复OTA恢复.ps1 | A:双击入口 | S:ASCII加CRLF避免中文码页；不自动提权
 一键修复OTA恢复.ps1[OR7T]: F:校验修复包并请求既有OTA任务恢复及生成脱敏报告 | R:code:tools/修复OTA恢复.Core.ps1,code:client-compiled/OtaClient.cs | A:同用户双击、60秒等待及JSON结果 | S:程序集仅内存加载免锁文件；仅替换升级器；不更配对周期定义；任务已运行不代表额度送达；原始异常不输出
@@ -188,6 +191,8 @@ test-ota-bundle-process.py[TV6S]: F:以回环签名服务验证固定启动链�
 test-account-quota-reset-guards.mjs[TI5T]: F:验证全量重置入口管理员及正文后撤权门禁 | R:code:server/user-http.mjs | A:Node内存测试 | S:合成会话和领域替身；普通编辑权不替代管理员；撤权注销CSRF均零写零推送
 test-account-quota-reset-http.mjs[TB5T]: F:验证真实HTTP重置暂估和官方新报告接管 | R:code:server/server.mjs,code:server/account-quota-reset.mjs | A:Node临时服务测试 | S:随机临时空库合成管理员设备；无Webhook不真实群发；核卡数量和原采集时间保留
 test-account-quota-reset.mjs[TB5T]: F:验证全量重置范围幂等暂估接管和单次通知 | R:code:server/account-quota-reset.mjs | A:Node内存库测试 | S:隐藏与新报告跳过；旧补传不接管；新时间不被旧覆盖；推送失败不回滚；原快照不修改
+test-reset-card-alerts.mjs[TM5T]: F:验证三个到期档位和跨实例去重及群脱敏 | R:code:server/reset-card-alerts.mjs | A:Node内存SQLite测试 | S:合成时钟与发送替身；隐藏和删除残留快照跳过；首次末档只推一次
+test-account-status.mjs[TD5T]: F:验证旧账号状态迁移幂等保留及手动过期写入 | R:code:server/account-status.mjs | A:Node内存SQLite测试 | S:仅合成旧库，不操作真实状态
 
 ===D:/zhoubc/projects/tools/codex-accounts/web/===
 .env.example[FC4T]: F:提供开发代理目标及关闭演示的配置示例 | R:code:web/vite.config.ts | A:VITE_API_TARGET、VITE_DEMO | S:-
@@ -206,7 +211,7 @@ vite.config.ts[FV6T]: F:配置 Vue 开发代理、相对资源路径和生产分
 App.vue[AU7T]: F:编排人员主壳折叠导航及可选择字号和权限刷新 | R:code:web/src/auth.ts,code:web/src/menus.ts,code:web/src/store.ts,code:web/src/font-size.ts | A:应用根及字号100至150选项 | S:菜单服务端授权；本人安全可进用户页；折叠仅内存；换身份清快照；隐藏暂停轮询；无读菜单不刷新
 api.ts[IN7T]: F:封装会话CSRF请求及全量重置和设备配对等错误提示 | R:code:web/src/auth.ts,code:web/src/types.ts,code:web/src/demo.ts | A:request、api、ApiError、setCredential | S:401清会话；写入不自动重试；演示不联网；凭据仅内存；重置预览漂移要求重新核实
 demo.ts[TD4T]: F:提供独立升级菜单及账号设备消息合成演示 | R:code:web/src/api.ts,code:web/src/menus.ts,code:web/src/ota.ts | A:demoRequest | S:不联网不持久业务；IP纯合成；不使用真实凭据或执行OTA
-domain.ts[DB6T]: F:计算额度风险筛选与在线和七天离线展示规则 | R:code:web/src/types.ts | A:projectQuota、remaining、matchesAccountFilter、online、recentOffline、sortRecentAccountDevices | S:近期离线需成功上报七天内含边界且当前离线，排未来未知；展示不清历史；推算用原锚点不改快照；全部窗口可用才清旧触顶
+domain.ts[DB6T]: F:计算额度在线筛选及账号过期页签归属 | R:code:web/src/types.ts | A:projectQuota、matchesAccountFilter、matchesAccountPool、recentOffline、remaining | S:expired仅单独页签，原池不改；旧状态仍展示；近七天排未来未知；推算不改快照；全部窗口可用才清旧触顶
 external-links.ts[DN5T]: F:根据协议、来源和嵌入限制选择外链打开方式 | R:- | A:externalTarget、ExternalTab | S:-
 font-size.ts[AC5T]: F:以提高后的字号基准应用六档外观偏好 | R:- | A:fontSizes、fontPercent、fontScale、fontSize、initFontSize | S:100%为旧CSS1.25倍即12变15；保100至150六档；新键base15默认100不叠加旧偏好；仅非敏感本地存储
 forms.ts[LU5T]: F:统一 Element Plus 校验与错误字段可访问性焦点 | R:- | A:validateForm | S:-
@@ -215,12 +220,12 @@ router.ts[AU6T]: F:声明独立升级等归组页面并重定向旧设置链接 
 store.ts[AD7T]: F:维护含独立升级页的授权快照和额度及动作状态 | R:code:web/src/auth.ts,code:web/src/api.ts,code:web/src/domain.ts | A:useData、useUI | S:ota菜单可刷新设备快照；无读菜单短路；换身份清数据丢迟到响应；默认周期仍需独立权限；推算不改原值；退出清配对列表
 style.css[FU5M]: F:定义主题响应布局与新字号基准和紧凑表格 | R:code:web/src/theme.ts,code:web/src/font-size.ts | A:全局CSS及compact-table/pager | S:字号变量缺省回退1.25，对应原100%提高25%
 theme.ts[AC4T]: F:管理浅色及科幻两种主题偏好 | R:- | A:theme、initTheme | S:-
-types.ts[FD6T]: F:定义账号人工重置暂估和设备及双程序OTA模型 | R:code:web/src/api.ts,code:web/src/reset-cards.ts | A:QuotaEntity、Snapshot、OtaRelease、OtaCapability、OtaJob | S:quota_manual_reset含Unix秒及审计ID不是采集证明；可选字段兼容旧服务；运行确认Unix秒；未知实际周期和版本保持null
+types.ts[FD6T]: F:定义含手动过期状态的账号设备及双程序OTA类型 | R:code:web/src/api.ts,code:web/src/reset-cards.ts | A:QuotaEntity、Alias、Snapshot、OtaRelease、OtaCapability、OtaJob | S:账号状态可选兼容旧服务；人工额度暂估不代表采集；运行确认Unix秒；未知周期版本保持空
 ota.ts[DV6T]: F:计算单双程序选择条件及恢复和替换范围提示 | R:code:web/src/types.ts,code:web/src/api.ts | A:otaEligibility、otaStatus、createOtaJobs、otaUpdateScope、otaBundleCapability | S:协议2需bundle2，恢复需独立能力；写入一次不重试；成功只认服务端success_reported_at
 browser-bindings.ts[IN6T]: F:定义浏览器绑定元数据并封装管理员绑定请求 | R:code:web/src/api.ts | A:listBrowserBindings、bindBrowser、revokeBrowserBinding | S:JS只接收安全元数据，明文凭证由服务端Cookie管理
 auth.ts[AI7T]: F:维护人员与虚拟身份会话菜单及设备配置类型 | R:code:web/src/api.ts,code:web/src/App.vue | A:useAuth、SessionUser、SystemMenu | S:关联设备与可见列表分别表达；is_admin仍依服务端鉴权；退出代际丢迟到读取；HttpOnly会话不持久凭据
 menus.ts[DU6T]: F:从授权扁平菜单构造两级分组和路由页面 | R:code:web/src/auth.ts,code:web/src/router.ts | A:menuGroups、menuPages | S:一级组无独立权限；父禁用孤立页及空组不产生导航
-overview.ts[DI6T]: F:裁剪概览账号池和七天拓扑并格式化容量设备提示 | R:code:web/src/views/Overview.vue | A:overviewScope、topologyMachines、capacityDeviceText | S:在线按账号设备联合stale而非硬件其他账号心跳；离线最多两名且保总数；设备不补无权账号；七天含边界排未来未知；不删记录
+overview.ts[DI6T]: F:排除过期账号的概览池范围并生成设备容量提示 | R:code:web/src/domain.ts,code:web/src/views/Overview.vue | A:overviewScope、topologyMachines、capacityDeviceText | S:全部范围排过期账号但保设备；分池设备只由可见当前账号决定；离线至多两名保总数；七天排未来未知
 users.ts[DI6T]: F:处理用户筛选删除资格及同名设备分组展开 | R:code:web/src/auth.ts,code:web/src/views/Users.vue | A:filterUsers、canDeleteUser、groupDeviceNames、expandDeviceNames | S:设备只按已授权候选分组；选名称展开全部硬件且保留候选外原授权；普通管理不可越级；最终写入由服务端校验
 ip-location.ts[DU5T]: F:格式化国家省市运营商和内网未知提示 | R:code:web/src/types.ts | A:ipLocationText | S:合并同名省市；旧服务缺字段显示归属地未知
 reset-cards.ts[DB5T]: F:定义官方与待接管补录摘要及到期预警 | R:code:web/src/components/QuotaCard.vue | A:OfficialResetCards、resetCardUrgency | S:2天红5天黄含边界；只按有效官方明细报警；补录不伪造有效期
@@ -234,7 +239,7 @@ Chart.vue[AU5T]: F:封装ECharts SVG图表及容量账号选择事件 | R:code:w
 DeviceMerge.vue[AH6T]: F:预览旧设备合并并校验源目标方向确认 | R:code:web/src/api.ts,code:web/src/store.ts | A:source、close、merged | S:目标变更或授权失效立即清空预览，执行不自动重试
 ExternalWorkspace.vue[AU5T]: F:呈现可切换关闭的外链iframe与浏览器兜底入口 | R:code:web/src/external-links.ts | A:tabs、active、select、close | S:-
 HistoryCleanup.vue[AD6T]: F:管理历史保留策略、预览和显式删除确认 | R:code:web/src/api.ts | A:历史清理设置组件 | S:首次开启自动清理另行提示；输入与授权变化使预览失效
-ManageDialog.vue[AU7T]: F:按动作权限提交账号周期和配对表单并在编辑中删除映射 | R:code:web/src/auth.ts,code:web/src/api.ts,code:web/src/components/PairingCodeViewer.vue | A:Action管理弹层 | S:删除映射另行确认不等于删历史；写入未知不重试；换身份丢迟到响应；离开清配对秘密
+ManageDialog.vue[AU7T]: F:按动作权限提交含手动过期的账号与周期配对表单 | R:code:web/src/auth.ts,code:web/src/api.ts,code:web/src/components/PairingCodeViewer.vue | A:Action管理弹层 | S:状态写入仍经服务端管理员检查；删映射不等于删历史；未知写入不重试；换身份丢迟到响应；离开清秘密
 PageHeading.vue[AU3T]: F:统一页面标题、说明和操作插槽布局 | R:- | A:title、note、eyebrow、默认插槽 | S:-
 QuotaCard.vue[AB6T]: F:展示账号额度设备和人工暂估及卡到期监控详情 | R:code:web/src/reset-cards.ts,code:web/src/components/ResetCards.vue,code:web/src/components/AccountMonitor.vue | A:item:Account | S:人工全量重置与周期推算分开提示待确认；红色优先；历史设备取前三；未知不补值
 ReadUnlock.vue[AI6T]: F:提供来源读取解锁与浏览器设备绑定入口 | R:code:web/src/api.ts,code:web/src/store.ts,code:web/src/components/BrowserBindings.vue | A:读取权限提示与解锁对话框 | S:解锁不建立管理授权，数据刷新失败单独提示，关闭清除口令
@@ -257,11 +262,11 @@ AccountQuotaReset.vue[AB6T]: F:预览并确认管理员全量额度重置及只�
 
 ===D:/zhoubc/projects/tools/codex-accounts/web/src/views/===
 Access.vue[AI6T]: F:管理邀请回查、接入设备弹窗及删除记录 | R:code:web/src/auth.ts,code:web/src/components/PairingCodeViewer.vue,code:web/src/components/DeviceDetails.vue | A:接入管理页面 | S:精确名称确认删除且不自动重试；失权清摘要；详情仅已授权快照；旧摘要码不可恢复
-Accounts.vue[AB6T]: F:展示账号额度排序筛选及管理员补卡和全量重置入口 | R:code:web/src/components/AccountQuotaReset.vue,code:web/src/components/ResetCardAdd.vue,code:web/src/domain.ts | A:账号表、全量重置、添加重置卡 | S:补卡搜索左重置搜索右且仅管理员；人工暂估标待采集确认并tips时间；先排序后分页；未知不补值
+Accounts.vue[AB6T]: F:展示账号额度排序及独立过期页签和管理员重置入口 | R:code:web/src/domain.ts,code:web/src/components/AccountQuotaReset.vue,code:web/src/components/ResetCardAdd.vue | A:账号表、expired页签、全量重置、补卡 | S:公共专属及全部池排除已过期；过期集中展示且原归属保持；先筛排后分页；补卡重置仅管理员；未知不补值
 Devices.vue[AH6T]: F:默认直展我的设备及七天离线和软删除列表 | R:code:web/src/components/DeviceDetails.vue,code:web/src/domain.ts,code:web/src/table-sorting.ts,code:web/src/ip-location.ts | A:默认我的设备、授权列表、近七天离线及恢复 | S:无status默认owned，显式筛选仍保留；单关联未删除直展；缺失明确空态；离线用recentOffline；删除恢复需管理权确认不重试
-Mapping.vue[AI6T]: F:分列管理账号状态隐藏及池和多人归属 | R:code:web/src/components/OwnershipEditor.vue,code:web/src/components/AccountDelete.vue,code:web/src/api.ts | A:映射表格、直接状态隐藏编辑、池归属编辑入口 | S:服务端分别鉴权；无乐观改值且未知写入不重试；永久删除保预览；删除映射转编辑弹窗
+Mapping.vue[AI6T]: F:管理含手动过期的账号状态和隐藏池归属 | R:code:web/src/auth.ts,code:web/src/components/OwnershipEditor.vue,code:web/src/api.ts | A:状态筛选与管理员编辑、隐藏和池归属 | S:账号状态编辑仅管理员；后端独立鉴权；无乐观改值；未知写入不重试；永久删除保预览
 NotFound.vue[AU3T]: F:提示路由不存在并提供返回首页入口 | R:code:web/src/router.ts | A:404 页面 | S:-
-Overview.vue[AA6T]: F:展示容量跳转和连续速度控制的太极设备拓扑 | R:code:web/src/overview.ts,code:web/src/table-sorting.ts,code:web/src/components/Chart.vue,code:web/src/components/DeviceTopology.vue | A:容量悬停跳转、0至100滑条、暂停缩放 | S:速度默认25且0停止，无档位；账号跳转限可见及菜单权；离线提示两名省略；未知不补零；七天只过滤；隐藏页暂停
+Overview.vue[AA6T]: F:展示排除过期账号的容量统计及可调太极拓扑 | R:code:web/src/overview.ts,code:web/src/domain.ts,code:web/src/components/DeviceTopology.vue | A:池统计、容量跳转、速度滑条 | S:池数量和容量共同排除expired；全部设备保留；跳转限可见及菜单权；速度0停；七天仅过滤
 Settings.vue[AC6T]: F:按细权限归组周期迁移和历史清理 | R:code:web/src/components/ReportingSettings.vue,code:web/src/components/ServerMigration.vue,code:web/src/components/HistoryCleanup.vue | A:系统配置页面 | S:页签各自授权；切页卸载旧组件；无权功能不因共享菜单开放
 Menus.vue[AI6T]: F:以可折叠树展示固定菜单并用弹窗编辑 | R:code:web/src/auth.ts,code:web/src/api.ts | A:树形只读行、编辑副本和保存 | S:固定路由不更换；保护配置页及父组；保存后刷新导航；不在展示行录入
 Users.vue[AI7T]: F:管理用户权限、单一关联设备及按名称选择可见硬件 | R:code:web/src/users.ts,code:web/src/api.ts,code:web/src/auth.ts | A:用户表、详情、编辑及设备候选 | S:列表名称去重；弹窗名称选择展开全部同名候选；打开旧部分授权不自动扩大；关联名称组不可取消；设备编辑需用户管理和分配权；普通人只本人；秘密关闭清除
@@ -278,7 +283,7 @@ ota.test.mjs[TV5T]: F:验证单双程序选择能力和范围及成功展示判�
 quota-reset.test.mjs[TB5T]: F:验证额度到期推算、跨周期及新报告覆盖规则 | R:code:web/src/domain.ts | A:Node类型剥离回归测试 | S:固定合成时间；校验原始快照不变、未知不补值及未重置周窗口继续预警
 menus.test.mjs[TU5T]: F:验证两级菜单排序和有效路由生成 | R:code:web/src/menus.ts | A:Node合成菜单测试 | S:禁用父子空组孤立页均不得产生导航
 account-filters.test.mjs[TB5T]: F:验证账号状态多选及额度区间与预警交集 | R:code:web/src/domain.ts | A:Node合成账号测试 | S:覆盖区间两端及未知额度、待采集与离线分离
-overview.test.mjs[TI5T]: F:验证概览授权池七天拓扑及容量设备提示 | R:code:web/src/overview.ts | A:Node合成范围测试 | S:在线离线分列且离线两名保总数；七天含边界排未来未知；不修改原数组；设备不补无权账号
+overview.test.mjs[TI5T]: F:验证过期分池恢复和七天拓扑及容量提示 | R:code:web/src/overview.ts,code:web/src/domain.ts | A:Node合成测试 | S:过期移出常规池不改归属或删设备；恢复状态回原池；七天含边界排未来；离线仅两名保总数
 users.test.mjs[TI5T]: F:验证用户筛选删除边界及同名设备选择展开 | R:code:web/src/users.ts | A:Node类型剥离测试 | S:合成数据验证名称唯一、多硬件展开、取消和候选外授权保留；覆盖禁用本人及越级删除
 ip-location.test.mjs[TN5T]: F:验证归属地文本、内网未知及同名省市展示 | R:code:web/src/ip-location.ts | A:Node类型剥离测试 | S:纯合成输入，无外部IP查询
 reset-cards.test.mjs[TB5T]: F:验证自动卡到期颜色的边界及未知处理 | R:code:web/src/reset-cards.ts | A:Node类型剥离测试 | S:固定合成时钟；覆盖红优先、过期已兑换及无明细不报警
@@ -292,7 +297,7 @@ config.toml[FC6T]: F:为当前可信项目配置 AOCI 和 CodeGraph stdio MCP | 
 FakeAppServer.cs[TN4T]: F:模拟账号额度RPC、大量错误流及不支持的活动接口 | R:code:client-compiled/tests/test-rpc.py,code:client-compiled/test-client.py | A:Main、合成stdio协议 | S:仅接受禁用plugins的app-server；不读取真实账号
 test-backend-contract.py[TN5T]: F:使用临时服务验证共享RPC报告与Node后端契约 | R:code:client-compiled/QuotaPrototype.cs,code:server/server.mjs | A:--node、--exe、--repo | S:仅临时数据库、合成配对与回环服务；不在源码目录累积结果
 test-rpc.py[TN5S]: F:验证共享只读RPC、可选活动兼容及HTTPS传输 | R:code:client-compiled/QuotaPrototype.cs,code:client-compiled/tests/FakeAppServer.cs | A:--exe、--repo | S:仅合成进程及回环证书；审计只读方法和不刷新令牌；测试证书不影响真实采集
-ResidentTests.cs[TR6M]: F:以合成会话验证资源恢复及清理异常保留脱敏 | R:code:client-compiled/ResidentCollector.cs,code:client-compiled/ResidentSession.cs,code:client-compiled/ResidentProcess.cs | A:cleanup-primary、recover、protocol-rpc、loop、crash-parent | S:cleanup-primary验证日志暂停证据保原始错误，未知只建一次；RPC方法码保留但canary不泄露；假等待加速；不访问真实设备
+ResidentTests.cs[TR6M]: F:用合成会话验证资源保护和清理退避预算 | R:code:client-compiled/ResidentCollector.cs,code:client-compiled/ResidentSession.cs | A:cleanup-primary、cleanup-confirmed、recover、protocol-rpc | S:未知树一次暂停，已确认树仅三次创建和两次退避；验证原始固定错误和脱敏RPC保留；不访问真实设备
 test-resident.py[TR5S]: F:用合成账号及临时HTTP验证自动恢复、保护暂停和崩溃回收 | R:code:client-compiled/tests/ResidentTests.cs,code:client-compiled/TestDriver.cs | A:--build | S:旧RPC暂停无resume接续；协议错误仍需resume；仅临时状态和自身进程；校验凭据字节保持
 OtaTests.cs[TV6S]: F:以合成信任根和回环HTTP验证独立及普通OTA协议 | R:code:client-compiled/OtaCore.cs,code:client-compiled/OtaClient.cs,code:client-compiled/OtaTransaction.cs | A:OtaTests.exe、HttpPolls | S:独立无报告可领取且不自启动；恢复意图绑定暂停摘要；普通客户端拒恢复；同摘要签名及断电事务边界；全为临时密钥任务替身
 Test-OtaInstaller.ps1[TV5T]: F:验证独立任务安装迁移及重装保留自定义周期 | R:code:client-compiled/Install-OtaSupport.Core.ps1 | A:BuildDirectory及任务替身断言 | S:初始五分钟及原禁用保持；自定义17分钟不重置；缺poll锁拒更新；保公钥备份和调用者锁；无真实任务
@@ -335,6 +340,8 @@ codex-quota-client-1.0.6-20261208T065126135Z.zip.sha256.txt[OV2T]: F:保存本�
 codex-quota-client-1.0.7-20261208T071018857Z.zip.sha256.txt[OV2T]: F:保存无窗口修复说明同步前的中间安装包摘要 | R:- | A:ZIP的SHA-256 | S:-
 codex-quota-client-1.0.7-20261208T071049401Z.zip.sha256.txt[OV2T]: F:保存本机安装及无窗口任务验证版1.0.7包摘要 | R:- | A:ZIP的SHA-256 | S:-
 codex-quota-client-1.0.8-20261208T075428994Z.zip.sha256.txt[OV2T]: F:保存双程序自更新支持版1.0.8安装包摘要 | R:- | A:ZIP的SHA-256 | S:-
+codex-quota-client-1.0.9-20261217T102516474Z.zip.sha256.txt[OV2T]: F:记录清理恢复修复版1.0.9安装包校验摘要 | R:- | A:ZIP的SHA256 | S:-
+采集器一键排查-停报日志版-20261217-181954.zip.sha256.txt[OV2T]: F:记录暂停与停报日志只读排查包摘要 | R:- | A:ZIP完整性校验 | S:-
 
 ===D:/zhoubc/projects/tools/codex-accounts/docs/superpowers/plans/===
 2026-10-29-低资源常驻采集器实施计划.md[SP4T]: F:记录常驻资源预算实施及隔离验证步骤 | R:code:docs/superpowers/specs/2026-10-29-低资源常驻采集器设计.md | A:实施计划与执行记录 | S:历史范围不含真实安装部署；不能替代当前验收
