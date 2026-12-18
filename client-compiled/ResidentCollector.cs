@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -120,6 +120,12 @@ public static class ResidentCollector
                         var cleanupFailure = error as ResidentCleanupException;
                         QuotaClient.Log(root, cleanupFailure != null ? code + " " + cleanupFailure.LogDetails : rpc == null ? code : code + " " + rpc.LogDetails);
                         if (code == "process_tree_cleanup_failed") {
+                            // 仅线程收尾失败且已确认旧进程树退出时，按原退避预算有限重试。
+                            if (cleanupFailure != null && cleanupFailure.ProcessConfirmed && failures < 3) {
+                                if (wait(new[] { stop }, ResidentRetry.DelayMilliseconds(failures)) == 0)
+                                    return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
+                                continue;
+                            }
                             // 清理未知不属于可重试故障，立即暂停以免旧树与新树叠加。
                             QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", code, "consecutive_failures", failures, "cleanup_details", cleanupFailure == null ? "unavailable" : cleanupFailure.LogDetails)));
                             return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);

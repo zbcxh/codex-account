@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -42,12 +42,15 @@ public static class ResidentTests
     }
     /// <summary>同时模拟账号切换与清理失败。参数：无。返回：仅供隔离回归的会话。</summary>
     private sealed class FailedCollectionCleanup : IResidentSession {
+        private readonly bool processConfirmed;
+        /// <summary>选择模拟的进程树状态。参数：是否已确认进程树退出。返回：隔离测试会话。</summary>
+        internal FailedCollectionCleanup(bool processConfirmed) { this.processConfirmed = processConfirmed; }
         private readonly ManualResetEvent fault = new ManualResetEvent(false);
         public WaitHandle Faulted { get { return fault; } }
         /// <summary>模拟三方身份不一致。参数：无。返回：不返回报告。</summary>
         public Dictionary<string, object> Collect() { throw new InvalidOperationException("ownership_mismatch"); }
         /// <summary>模拟清理无法确认。参数：无。返回：固定清理异常。</summary>
-        public void Dispose() { fault.Dispose(); throw new InvalidOperationException("process_tree_cleanup_failed"); }
+        public void Dispose() { fault.Dispose(); throw new ResidentCleanupException(null, "cleanup_stage=fixture", null, processConfirmed); }
     }
     /// <summary>模拟首轮成功但立即空闲故障的会话。参数：合成会话。返回：早退事件包装器。</summary>
     private sealed class EarlyFault : IResidentSession {
@@ -159,12 +162,12 @@ public static class ResidentTests
                 }
                 return 0;
             }
-            if (mode == "cleanup-primary" || mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
+            if (mode == "cleanup-primary" || mode == "cleanup-confirmed" || mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
                 string root = args[1]; var waits = new List<int>(); int created = 0;
                 Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE", mode == "protocol-rpc" ? mode : "reuse");
                 using (var stop = new ManualResetEvent(false)) {
                     Func<ResidentBudget, IResidentSession> factory = delegate(ResidentBudget budget) {
-                        created++; if (mode == "cleanup-primary") return new FailedCollectionCleanup();
+                        created++; if (mode == "cleanup-primary" || mode == "cleanup-confirmed") return new FailedCollectionCleanup(mode == "cleanup-confirmed");
                         if (mode == "backoff") throw new InvalidOperationException("fixture_init_failure");
                         // 前两轮模拟未登录，随后模拟上游故障，最后恢复正常账号与额度。
                         if (mode == "recover") Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE",
@@ -190,6 +193,9 @@ public static class ResidentTests
                         Check(rpcError.LogDetails.Contains("rpc_method=account/read") && rpcError.LogDetails.Contains("rpc_code=-32603") && !rpcError.LogDetails.Contains("example.invalid"), "cleanup_lost_safe_rpc");
                         Check(created == 1 && Convert.ToInt32(outcome["exit_code"]) == 2, "cleanup_restarted_unknown_tree");
                     }
+                    // 进程树已退出时最多尝试三次，保留退避和最后的暂停证据。
+                    if (mode == "cleanup-confirmed")
+                        Check(created == 3 && waits.Count == 2 && waits[0] == 300000 && waits[1] == 900000 && Convert.ToInt32(outcome["exit_code"]) == 2, "cleanup_retry_budget");
                     outcome["created"] = created; outcome["waits"] = waits; Console.WriteLine(Json.Serialize(outcome));
                     return 0;
                 }

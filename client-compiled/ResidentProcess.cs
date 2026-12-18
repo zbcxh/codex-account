@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -227,7 +227,9 @@ public sealed class ResidentProcess : IDisposable
             if (job != null) {
                 var clock = Stopwatch.StartNew();
                 do {
-                    treeEmpty = ResidentNative.Get<ResidentNative.Accounting>(job, 1).Active == 0;
+                    // 作业记账查询可能短暂失败；在原有截止时间内继续核验，不能把一次失败当成仍有残留。
+                    try { treeEmpty = ResidentNative.Get<ResidentNative.Accounting>(job, 1).Active == 0; queryFailed = false; }
+                    catch (InvalidOperationException error) { if (error.Message != "resource_state_unknown") throw; queryFailed = true; }
                     if (treeEmpty || clock.ElapsedMilliseconds >= 10000) break;
                     Thread.Sleep(50);
                 } while (true);

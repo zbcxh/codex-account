@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
@@ -17,13 +17,15 @@ public interface IResidentSession : IDisposable
 /// <summary>保留清理前错误及固定分项诊断。参数：原始错误、固定诊断与清理错误。返回：不含原始异常正文的清理异常。</summary>
 internal sealed class ResidentCleanupException : InvalidOperationException {
     internal string LogDetails { get; private set; }
+    internal bool ProcessConfirmed { get; private set; }
     /// <summary>绑定原始故障和清理阶段。参数：原始错误、固定字段、清理异常。返回：固定错误码异常。</summary>
-    internal ResidentCleanupException(Exception primary, string details, Exception cleanup)
+    internal ResidentCleanupException(Exception primary, string details, Exception cleanup, bool processConfirmed = false)
         : base("process_tree_cleanup_failed", cleanup) {
         string code = primary == null ? "none" : primary is InvalidOperationException ? primary.Message : "resident_session_failed";
         if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^[a-z_]{1,64}$")) code = "resident_session_failed";
         var rpc = primary as QuotaRpcException;
         var previous = cleanup as ResidentCleanupException;
+        ProcessConfirmed = processConfirmed || (previous != null && previous.ProcessConfirmed);
         // 无原始故障的内层只提供分项，避免重复的 primary_error=none 覆盖外层真实原因。
         LogDetails = (primary == null ? "" : "primary_error=" + code) + (rpc == null ? "" : " " + rpc.LogDetails)
             + (previous == null ? "" : " " + previous.LogDetails) + " " + details;
@@ -190,6 +192,6 @@ public sealed class ResidentSession : IResidentSession
         if (ended) { ready.Dispose(); failed.Dispose(); stopping.Dispose(); }
         if (cleanupError != null || !ended) throw new ResidentCleanupException(null,
             "cleanup_stage=session process_confirmed=" + (cleanupError == null ? "1" : "0") + " reader_ended=" + (readerEnded ? "1" : "0")
-            + " errors_ended=" + (errorsEnded ? "1" : "0") + " monitor_ended=" + (monitorEnded ? "1" : "0"), cleanupError);
+            + " errors_ended=" + (errorsEnded ? "1" : "0") + " monitor_ended=" + (monitorEnded ? "1" : "0"), cleanupError, cleanupError == null);
     }
 }
