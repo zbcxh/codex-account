@@ -85,47 +85,68 @@ function Send-OtaVerifiedArtifact {
 }
 
 try {
+    $stage='windows_identity'
     $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
     if(-not(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw '请以当前配对Windows用户的管理员权限运行本脚本。'}
     $collector=Join-Path $quotaRoot 'bin/CodexQuotaCollector.exe'
     # 只加载内存字节，避免验证进程占用正在被 OTA 替换及删除的程序文件。
+    $stage='load_collector'
     [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($collector))
+    $stage='state_permissions'
     [QuotaClient]::CheckPrivate($quotaRoot)
     $config=[QuotaClient]::Read((Join-Path $quotaRoot 'config.json'),$false)
+    $stage='paired_endpoint'
     $endpoint=[QuotaPrototype]::Endpoint([string]$config['server_url'])
     # 本次工具限定既有正式站点，禁止把管理员凭据发给任意配置地址。
     if($endpoint.Scheme -ne 'https' -or $endpoint.Host -cne 'codex.zbcxh.fun' -or $endpoint.Port -ne 443){throw 'unexpected_paired_server'}
     $base='https://codex.zbcxh.fun';$clientId=[string]$config['client_id']
     if(-not $clientId){throw 'existing_client_id_missing'}
     $taskName=if($config.ContainsKey('task_name')){[string]$config['task_name']}else{'CodexQuotaMonitor'}
+    $stage='collector_task'
     [void][OtaTasks]::Access($taskName,$quotaRoot,$false,$false)
+    $stage='updater_task'
     [void][OtaTasks]::Access(($taskName+'-OTA'),$quotaRoot,$true,$false)
     $task=Get-ScheduledTask -TaskName $taskName
+    $stage='read_task_definition'
     $collectorXml=Export-ScheduledTask -TaskName $taskName;$updaterXml=Export-ScheduledTask -TaskName ($taskName+'-OTA')
     $xml=[xml]$collectorXml
     if($task.State -ne 'Running' -or -not $task.Settings.Enabled -or $xml.Task.Actions.Exec.Arguments -cne '--resident'){throw '需要原常驻任务已启用并正在运行；本工具不启用或切换模式。'}
     if(Test-Path -LiteralPath (Join-Path $quotaRoot 'ota/stop.request')){throw 'existing_ota_stop_request_preserve_evidence'}
+    $stage='configuration_baseline'
     $baseline=@{}
     foreach($name in @('config.json','token.bin','resident.schedule.json','ota.trust.json','bin/CodexQuotaUpdater.exe')){$baseline[$name]=(Get-FileHash -LiteralPath (Join-Path $quotaRoot $name)).Hash}
     if(Test-Path -LiteralPath (Join-Path $quotaRoot 'token.lm.bin')){$baseline['token.lm.bin']=(Get-FileHash -LiteralPath (Join-Path $quotaRoot 'token.lm.bin')).Hash}
+    $stage='verification_directory'
     $area=[QuotaClient]::PrivateDirectory($quotaRoot,(Join-Path $quotaRoot 'verification'))
+    $stage='verification_lock'
     $runLock=New-Object IO.FileStream((Join-Path $area '.verification.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     $reportPath=Join-Path $area ((Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N')+'.json')
+    $stage='read_signed_release'
     $envelope=Get-Content -LiteralPath (Join-Path $ReleaseDirectory 'release.json') -Raw -Encoding UTF8|ConvertFrom-Json
     $trust=[QuotaClient]::Read((Join-Path $quotaRoot 'ota.trust.json'),$false)
+    $stage='verify_signature'
     $verified=[OtaCore]::Verify([string]$envelope.manifest,[string]$envelope.signature,$trust,0,[OtaCore]::Now())
     $manifest=[pscustomobject]$verified
     $artifact=Join-Path $ReleaseDirectory ($manifest.sha256+'.exe')
     if((Get-Item -LiteralPath $artifact).Length -ne $manifest.size -or (Get-FileHash -LiteralPath $artifact).Hash.ToLowerInvariant() -cne $manifest.sha256){throw 'local_artifact_hash_or_size_mismatch'}
+    $stage='check_baseline'
     Read-OtaLocalEvidence|Out-Null
     Write-Host ('将仅验证本机身份对应设备，版本 '+$manifest.version+'，序号 #'+$manifest.release_seq+'。最长等待 '+$TimeoutMinutes+' 分钟。')
-    $credential=Get-Credential -Message '请输入正式面板管理员账号和密码（仅内存使用）'
+    $stage='administrator_prompt'
+    # 使用控制台安全输入，避免 Windows PowerShell 5.1 的凭据对话框隐藏在其他窗口后。
+    $adminUser=Read-Host '请输入正式面板系统管理员账号'
+    if([string]::IsNullOrWhiteSpace($adminUser)){throw 'login_cancelled'}
+    $adminSecret=Read-Host '请输入正式面板管理员密码（输入不会显示）' -AsSecureString
+    $credential=New-Object System.Management.Automation.PSCredential($adminUser,$adminSecret)
+    $adminSecret=$null
     if(-not $credential){throw 'login_cancelled'}
     [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
     $script:session=New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $loginBody=@{username=$credential.UserName;password=$credential.GetNetworkCredential().Password}
+    $stage='administrator_login'
     try{$login=Invoke-OtaAdminApi '/api/auth/login' $loginBody}finally{$loginBody=$null;$credential=$null}
     if(-not $login.user.is_admin){throw 'system_administrator_required'}
+    $stage='cloud_registration_and_local_ota'
     $result=Invoke-LocalOtaVerification -ClientId $clientId -Manifest $manifest -Envelope $envelope -TimeoutSeconds ($TimeoutMinutes*60) `
         -Api {param($route,$body) Invoke-OtaAdminApi $route $body} -ReadLocal {Read-OtaLocalEvidence} -Upload {Send-OtaVerifiedArtifact} -Now {[OtaCore]::Now()} -Wait {Start-Sleep -Seconds 10}
     $result|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $reportPath -Encoding UTF8
@@ -134,7 +155,7 @@ try {
 } catch {
     # 不输出底层异常对象或HTTP正文；只保存固定错误信息，保留安装现场不重配。
     $message=$_.Exception.Message
-    if($message -notmatch '^[a-z_]+(?:[ /A-Za-z0-9_=.-]*|；.*)$' -and $message -notmatch '^(请以|需要原)'){$message='verification_stopped_check_stage_and_configuration'}
+    if($message -notmatch '^[a-z_]+(?:[ /A-Za-z0-9_=.-]*|；.*)$' -and $message -notmatch '^(请以|需要原)'){$message='verification_stopped_at_'+$stage}
     if($reportPath){
         $safeState=$null
         try{$local=Get-Content -LiteralPath (Join-Path $quotaRoot 'ota/state.json') -Raw -Encoding UTF8|ConvertFrom-Json;$safeState=@{job_id=$local.job_id;phase=$local.phase;highest_seq=$local.highest_seq}}catch{}

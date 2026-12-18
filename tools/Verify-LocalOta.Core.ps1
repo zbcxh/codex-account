@@ -52,7 +52,8 @@
     $job=$results[0].job
     if($job.machine_id -ne $id -or $job.client_id -cne $ClientId -or $job.seq -ne $Manifest.release_seq -or -not $job.job_id){throw 'ota_job_identity_mismatch'}
     $deadline=(& $Now)+$TimeoutSeconds;$lastPhase='';$installedDeadline=$null;$verifiedResult=$null
-    while((& $Now) -le $deadline){
+    # 已安装后即使轮询跨过截止秒，也必须再核验一次并保存明确结论。
+    while($null -ne $installedDeadline -or (& $Now) -le $deadline){
         # 只重读状态，不重复提交发布或任务；超时保留现场。
         $list=& $Api '/api/ota/list' @{}
         $jobs=@($list.jobs|Where-Object {$_.job_id -ceq $job.job_id -and $_.machine_id -eq $id -and $_.client_id -ceq $ClientId -and $_.seq -eq $Manifest.release_seq})

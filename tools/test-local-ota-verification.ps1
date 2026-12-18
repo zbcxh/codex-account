@@ -7,7 +7,7 @@
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Verify-LocalOta.Core.ps1')
 $count=0
-foreach($scenario in @('success','foreign','duplicate','busy','write_unknown','failed','no_report','changed')) {
+foreach($scenario in @('success','deadline_overshoot','foreign','duplicate','busy','write_unknown','failed','no_report','changed')) {
     # 每个场景重新建立替身，确保失败不会污染其他场景。
     $box=@{time=100;writes=0;published=$false;created=$false}
     $manifest=[pscustomobject]@{release_seq=1;sha256=('a'*64);key_id='synthetic-root';expires_at=999}
@@ -43,9 +43,11 @@ foreach($scenario in @('success','foreign','duplicate','busy','write_unknown','f
         return [pscustomobject]@{job_id='synthetic-job';phase='installed';highest_seq=1;sha256=('a'*64);running=$true}
     }
     $caught=$null
-    try{ $result=Invoke-LocalOtaVerification -ClientId 'synthetic-client' -Manifest $manifest -Envelope @{} -Api $api -ReadLocal $readLocal -Upload {} -Now {$box.time} -Wait {$box.time+=5} -TimeoutSeconds 20 }
+    try{ $result=Invoke-LocalOtaVerification -ClientId 'synthetic-client' -Manifest $manifest -Envelope @{} -Api $api -ReadLocal $readLocal -Upload {} -Now {$box.time} -Wait {if($scenario -eq 'deadline_overshoot'){$box.time+=7}else{$box.time+=5}} -TimeoutSeconds 20 }
     catch{$caught=$_.Exception.Message}
     if($scenario -eq 'success'){if($caught -or -not $result.verified){throw ('success_not_verified: '+$caught)};if($box.time -ne 160){throw 'installed_did_not_wait_60_seconds'}}
+    # 用不能整除60秒的轮询模拟网络和调度延迟。
+    elseif($scenario -eq 'deadline_overshoot'){if($caught -or -not $result.verified -or $box.time -ne 163){throw 'installed_deadline_overshoot_not_verified'}}
     elseif(-not $caught){throw ('expected_failure_'+$scenario)}
     if($scenario -in @('foreign','duplicate','busy') -and $box.writes -ne 0){throw 'preflight_wrote'}
     if($scenario -eq 'write_unknown' -and $box.writes -ne 2){throw 'uncertain_write_retried'}
