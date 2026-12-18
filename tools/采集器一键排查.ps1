@@ -1,4 +1,4 @@
-﻿param([string]$StateDirectory=(Join-Path $env:LOCALAPPDATA 'CodexQuota'),[string]$OutputDirectory=$PSScriptRoot)
+﻿param([string]$StateDirectory=(Join-Path $env:LOCALAPPDATA 'CodexQuota'),[string]$OutputDirectory=$PSScriptRoot,[string]$IncidentAt)
 $ErrorActionPreference='Stop'
 # 权限不足时保留可读取项目；文件存在性不能越过用户权限边界。
 $PSDefaultParameterValues=@{'Test-Path:ErrorAction'='SilentlyContinue'}
@@ -36,7 +36,7 @@ function Get-TaskEvidence($Task,[string]$Root){
 }
 
 $before=Get-ConfigurationBaseline $StateDirectory
-$report=[ordered]@{schema_version=1;generated_at=[DateTimeOffset]::Now.ToString('o');read_only=$true;scope='current_windows_user';state_directory_exists=(Test-Path -LiteralPath $StateDirectory -PathType Container);config_present=(Test-Path -LiteralPath (Join-Path $StateDirectory 'config.json'));collector=(Get-BinaryEvidence (Join-Path $StateDirectory 'bin\CodexQuotaCollector.exe'));updater=(Get-BinaryEvidence (Join-Path $StateDirectory 'bin\CodexQuotaUpdater.exe'));tasks=@();task_query='unverified';processes=@();process_query='unverified';ota=@{};recent_log_codes=@();findings=@()}
+$report=[ordered]@{schema_version=2;generated_at=[DateTimeOffset]::Now.ToString('o');read_only=$true;scope='current_windows_user';state_directory_exists=(Test-Path -LiteralPath $StateDirectory -PathType Container);config_present=(Test-Path -LiteralPath (Join-Path $StateDirectory 'config.json'));collector=(Get-BinaryEvidence (Join-Path $StateDirectory 'bin\CodexQuotaCollector.exe'));updater=(Get-BinaryEvidence (Join-Path $StateDirectory 'bin\CodexQuotaUpdater.exe'));tasks=@();task_query='unverified';processes=@();process_query='unverified';ota=@{};recent_log_codes=@();findings=@()}
 try{
     # 按名称或明确采集器动作识别任务，不导出任务XML及主体账号。
     $tasks=@(Get-ScheduledTask|Where-Object {$_.TaskName -like '*CodexQuota*' -or @($_.Actions|Where-Object {$_.Execute -like '*CodexQuotaCollector.exe' -or $_.Execute -like '*CodexQuotaUpdater.exe' -or $_.Arguments -like '*Collect-CodexQuota.ps1*'}).Count -gt 0})
@@ -64,6 +64,52 @@ try{
     $known=@('rpc_error','rpc_protocol_error','ota_recovery_required','ota_poll_deferred','ota_start_deferred','report_queued_http_0','report_ok','automatic_login_and_rpc_recovery')
     foreach($code in $known){$count=@($tail|Where-Object {$_ -match ('(?<![a-z_])'+[regex]::Escape($code)+'(?![a-z_])')}).Count;if($count){$report.recent_log_codes+=@{code=$code;count=$count}}}
 }catch{$report.findings+='最近200行日志未读取，不能据此认定无错误。'}
+
+# 只允许输出固定诊断枚举，未知原因可能包含本机数据，统一遮盖。
+$codes=@('rpc_error','rpc_protocol_error','rpc_timeout','rpc_closed','account_unavailable','ownership_mismatch','process_tree_cleanup_failed','resident_session_failed','resident_paused','ota_recovery_required','ota_poll_deferred','ota_start_deferred','report_queued_http_0','report_ok','automatic_login_and_rpc_recovery')
+$pausePath=Join-Path $StateDirectory 'resident.paused.json'
+$pause=Read-SafeJson $pausePath
+$report.pause=@{present=$report.ota.paused;readable=($null -ne $pause)}
+if($pause){
+    $report.pause.reason=if($pause.reason -cin $codes){$pause.reason}else{'other_redacted'}
+    if($pause.consecutive_failures -is [int] -and $pause.consecutive_failures -ge 0){$report.pause.consecutive_failures=$pause.consecutive_failures}
+}
+if($IncidentAt){
+    $anchor=[DateTimeOffset]::ParseExact($IncidentAt,'yyyy-MM-ddTHH:mm:sszzz',[Globalization.CultureInfo]::InvariantCulture)
+    $from=$anchor.AddHours(-2)
+    $to=$anchor.AddHours(24)
+    $report.incident_log=@{from=$from.ToString('o');to=$to.ToString('o');files_read=0;earliest_retained=$null;latest_retained=$null;events=@();matched=0}
+    $events=New-Object 'System.Collections.Generic.List[object]'
+    $earliest=$null
+    $latest=$null
+    # 同时检查当前日志和上一份轮转日志；只投影时间、固定事件码及白名单 RPC 方法和数字错误码。
+    foreach($name in @('report.log.1','report.log')){
+        try{
+            $logPath=Join-Path $StateDirectory ('logs\'+$name)
+            if((Get-Item -LiteralPath $logPath).Length -gt 2097152){continue}
+            $lines=Get-Content -LiteralPath $logPath -Encoding UTF8
+            $report.incident_log.files_read++
+            foreach($line in $lines){
+                if($line -cnotmatch '^(\S{33}) compiled ([a-z_0-9]+)(?: (.*))?$'){continue}
+                $stamp=$Matches[1];$code=$Matches[2];$details=$Matches[3]
+                $at=[DateTimeOffset]::MinValue
+                if(-not [DateTimeOffset]::TryParseExact($stamp,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$at)){continue}
+                if($null -eq $earliest -or $at -lt $earliest){$earliest=$at}
+                if($null -eq $latest -or $at -gt $latest){$latest=$at}
+                if($at -lt $from -or $at -gt $to -or $code -cnotin $codes){continue}
+                $event=[ordered]@{at=$at.ToString('o');code=$code}
+                # 仅匹配消息前的结构化字段，避免把错误正文当作诊断字段。
+                if(($details -csplit ' rpc_message=',2)[0] -cmatch '(?:^| )rpc_method=(initialize|account/read|account/rateLimits/read|account/usage/read) rpc_code=(-?\d{1,10})(?: |$)'){
+                    $event.rpc_method=$Matches[1];$event.rpc_code=[long]$Matches[2]
+                }
+                $events.Add([pscustomobject]$event)
+            }
+        }catch{continue}
+    }
+    if($null -ne $earliest){$report.incident_log.earliest_retained=$earliest.ToString('o');$report.incident_log.latest_retained=$latest.ToString('o')}
+    $report.incident_log.matched=$events.Count
+    $report.incident_log.events=@($events | Sort-Object at | Select-Object -Last 300)
+}
 if(-not $report.updater.exists -or -not $report.ota.trust_present){$report.findings+='OTA支持不完整：升级器或可信公钥缺失。'}
 if($report.ota.stop_requested){$report.findings+='存在OTA停止请求，需核实升级器退出及恢复状态；本工具未删除标记。'}
 if($report.ota.paused){$report.findings+='存在暂停标记；本工具未恢复或清除。'}
