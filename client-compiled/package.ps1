@@ -3,6 +3,8 @@
 隔离构建、校验并交付客户端ZIP，保留历史包；不安装、不启动采集器、不操作服务或计划任务。
 .PARAMETER Version
 发布版本，默认1.0.0。
+.PARAMETER PreserveCollectorFromZip
+仅更新独立升级器时沿用已有同版本ZIP中的采集器，保留原采集器字节和来源摘要。
 .PARAMETER BuildId
 唯一构建编号，默认UTC编译时间；同名发布禁止覆盖。
 .OUTPUTS
@@ -10,6 +12,7 @@
 #>
 param(
     [ValidatePattern('^\d{1,4}\.\d{1,4}\.\d{1,4}$')][string]$Version='1.0.0',
+    [string]$PreserveCollectorFromZip,
     [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z._-]{0,95}$')][string]$BuildId=([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ'))
 )
 $ErrorActionPreference='Stop'
@@ -57,15 +60,36 @@ try {
     $shell=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build.ps1') -OutputDirectory $build -Version $Version -BuildId $BuildId | Out-Host
     if($LASTEXITCODE -ne 0){throw '构建失败，保留原安装包。'}
+    $preservedCollector=$null;$collectorOrigin=$null
+    if($PreserveCollectorFromZip){
+        # 独立升级器更新允许固定沿用既有正式包采集器；逐项核对旧ZIP校验文件和内置清单。
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $oldZip=[IO.Path]::GetFullPath($PreserveCollectorFromZip)
+        $oldDigest=(Get-FileHash -LiteralPath $oldZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        $check=Get-Content -LiteralPath ($oldZip+'.sha256.txt') -Raw
+        if(-not $check.StartsWith($oldDigest)){throw '旧包SHA256不符。'}
+        $old=[IO.Compression.ZipFile]::OpenRead($oldZip)
+        try{
+            $meta=$old.GetEntry('manifest.json')
+            $reader=New-Object IO.StreamReader($meta.Open())
+            try{$oldManifest=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
+            if($oldManifest.version -cne $Version){throw '保留采集器版本不匹配。'}
+            $preservedCollector=Join-Path $work 'preserved-collector.exe'
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($old.GetEntry('bin/CodexQuotaCollector.exe'),$preservedCollector,$false)
+            if((Get-FileHash $preservedCollector -Algorithm SHA256).Hash.ToLowerInvariant() -cne $oldManifest.collector_sha256){throw '旧采集器摘要不符。'}
+            $collectorOrigin=@{archive_sha256=$oldDigest;build=$oldManifest.build;collector_sha256=$oldManifest.collector_sha256}
+        }finally{$old.Dispose()}
+    }
     $files=@()
     foreach($name in $scripts){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage;$files+=$name}
     foreach($name in @('CodexQuotaCollector.exe','CodexQuotaUpdater.exe','CodexQuotaBootstrap.exe')){
         $exe=Join-Path $build $name
         $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
         if($info.FileVersion -ne ($Version+'.0') -or $info.ProductVersion -ne ($Version+'+'+$BuildId)){throw '程序版本或构建编号不一致。'}
-        Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'bin');$files+=('bin/'+$name)
+        if($name -eq 'CodexQuotaCollector.exe' -and $preservedCollector){$exe=$preservedCollector}
+        Copy-Item -LiteralPath $exe -Destination (Join-Path (Join-Path $stage 'bin') $name);$files+=('bin/'+$name)
     }
-    $manifest=[ordered]@{version=$Version;build=$BuildId;collector_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant();updater_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaUpdater.exe') -Algorithm SHA256).Hash.ToLowerInvariant();bootstrap_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaBootstrap.exe') -Algorithm SHA256).Hash.ToLowerInvariant();source_commit=$revision;source_dirty=($changes.Count -gt 0);source_hashes=$sourceHashes;validation='build-identity-whitelist-sha256';files=@()}
+    $manifest=[ordered]@{version=$Version;build=$BuildId;collector_sha256=(Get-FileHash -LiteralPath (Join-Path $stage 'bin/CodexQuotaCollector.exe') -Algorithm SHA256).Hash.ToLowerInvariant();updater_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaUpdater.exe') -Algorithm SHA256).Hash.ToLowerInvariant();bootstrap_sha256=(Get-FileHash -LiteralPath (Join-Path $build 'CodexQuotaBootstrap.exe') -Algorithm SHA256).Hash.ToLowerInvariant();collector_origin=$collectorOrigin;source_commit=$revision;source_dirty=($changes.Count -gt 0);source_hashes=$sourceHashes;validation='build-identity-whitelist-sha256';files=@()}
     foreach($name in $files){$manifest.files+=@{path=$name;sha256=(Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash.ToLowerInvariant()}}
     [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'),($manifest|ConvertTo-Json -Depth 6),(New-Object Text.UTF8Encoding($false)))
     Add-Type -AssemblyName System.IO.Compression
