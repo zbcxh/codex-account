@@ -1,3 +1,4 @@
+import {CollectorRecovery} from './collector-recovery.mjs';
 import {OtaPollingConfig} from './ota-polling.mjs';
 import crypto from 'node:crypto';
 
@@ -60,6 +61,7 @@ export class Ota{
       CREATE TABLE IF NOT EXISTS ota_capability(machine_id INTEGER PRIMARY KEY,client_id TEXT NOT NULL,seq INTEGER NOT NULL,key_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS ota_job(job_id TEXT PRIMARY KEY,machine_id INTEGER NOT NULL,client_id TEXT NOT NULL,seq INTEGER NOT NULL,state TEXT NOT NULL,error TEXT,updated_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS ota_one_active ON ota_job(machine_id) WHERE state NOT IN ('installed','failed','rolled_back');`);
+    this.recovery=new CollectorRecovery(db,clock);
   }
   /** 功能：登记已验签发布；参数：信封、固定公钥与可选固定密钥ID，信封可带合成bytes及updater_bytes；返回值：清单。 */
   publish(envelope,key,expectedKeyId=null){
@@ -110,6 +112,8 @@ export class Ota{
     if(typeof recover!=='boolean')throw Error('bad_ota_request');
     if(!Number.isSafeInteger(seq)||seq<1)throw Error('ota_not_eligible');
     this.expire(id);
+    this.recovery.expire(id);
+    if(this.db.prepare("SELECT 1 FROM collector_recovery_command WHERE machine_id=? AND state='pending'").get(id))throw Error('recovery_busy');
     if(recover&&!this.db.prepare('SELECT 1 FROM ota_recovery_capability WHERE machine_id=? AND client_id=? AND independent_poll=1').get(id,client))throw Error('ota_recovery_not_supported');
     const cap=this.db.prepare('SELECT * FROM ota_capability WHERE machine_id=? AND client_id=?').get(id,client);
     const release=this.db.prepare('SELECT * FROM ota_release WHERE seq=?').get(seq);
@@ -180,6 +184,6 @@ export class Ota{
         if(!job.updater_reported_at)job.success_reported_at=null;
       }
     }
-    return {releases,jobs,polling_policy:this.polling.policy(),capabilities:this.db.prepare('SELECT c.*,COALESCE(r.independent_poll,0) AS independent_poll,COALESCE(b.bundle_protocol,0) AS bundle_protocol,b.updater_version,b.updater_sha256,b.updater_reported_at FROM ota_capability c LEFT JOIN ota_recovery_capability r ON r.machine_id=c.machine_id AND r.client_id=c.client_id LEFT JOIN ota_bundle_capability b ON b.machine_id=c.machine_id AND b.client_id=c.client_id').all().map(cap=>({...cap,polling_config:this.polling.describe(cap.machine_id)}))};
+    return {...this.recovery.list(),releases,jobs,polling_policy:this.polling.policy(),capabilities:this.db.prepare('SELECT c.*,COALESCE(r.independent_poll,0) AS independent_poll,COALESCE(b.bundle_protocol,0) AS bundle_protocol,b.updater_version,b.updater_sha256,b.updater_reported_at FROM ota_capability c LEFT JOIN ota_recovery_capability r ON r.machine_id=c.machine_id AND r.client_id=c.client_id LEFT JOIN ota_bundle_capability b ON b.machine_id=c.machine_id AND b.client_id=c.client_id').all().map(cap=>({...cap,polling_config:this.polling.describe(cap.machine_id)}))};
   }
 }

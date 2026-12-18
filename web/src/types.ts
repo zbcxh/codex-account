@@ -29,7 +29,9 @@ export interface OtaCapability {machine_id:number;client_id:string;seq:number;ke
 /** 功能：描述设备升级任务；参数：列表响应；返回值：任务阶段、安全错误码及Unix秒更新时间，recover为0/1恢复意图，不表示真实额度已送达。 */
 export interface OtaJob {job_id:string;machine_id:number;client_id:string;seq:number;state:string;error:string|null;updated_at:number;success_reported_at?:number|null;recover?:number}
 /** 功能：描述管理员升级列表；参数：管理员列表接口响应；返回值：已验签发布、任务、设备能力及可选领取周期默认策略。 */
-export interface OtaList {ok:boolean;releases:OtaRelease[];jobs:OtaJob[];capabilities:OtaCapability[];polling_policy?:{default_interval_minutes:number;version:number}}
+/** 功能：定义独立恢复指令；参数：服务端快照；返回值：执行状态及Unix秒成功上报，启动确认不冒充恢复成功。 */
+export interface RecoveryCommand {command_id:string;machine_id:number;client_id:string;state:string;error:string|null;created_at:number;updated_at:number;success_reported_at:number|null}
+export interface OtaList {collector_faults?:{machine_id:number;client_id:string;reason:string;state:string;observed_at:number;retry_at:number;received_at:number}[];recovery_commands?:RecoveryCommand[];recovery_capabilities?:{machine_id:number;client_id:string;reported_at:number}[];ok:boolean;releases:OtaRelease[];jobs:OtaJob[];capabilities:OtaCapability[];polling_policy?:{default_interval_minutes:number;version:number}}
 /** 功能：描述批量创建的逐设备结果；参数：管理员任务接口响应；返回值：成功任务或单设备安全错误码。 */
 export interface OtaCreateResponse {ok:boolean;results:{machine_id:number;job?:OtaJob;error?:string}[]}
 

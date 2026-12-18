@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed,onUnmounted,ref,watch} from 'vue';
+import {ElMessageBox} from 'element-plus';
 import type {TableInstance} from 'element-plus';
 import {api} from '../api';
 import {useData,useUI} from '../store';
@@ -14,8 +15,21 @@ const releaseSeq=ref<number>(),selectedIds=ref<number[]>([]),results=ref<OtaCrea
 const deviceTable=ref<TableInstance>();
 const defaultPolling=ref(5),pollingTarget=ref<{machine_id:number;label:string}|null>(null),inheritPolling=ref(true),devicePolling=ref(5);
 
-const activeTab=ref('list'),jobPage=ref(1);
+const activeTab=ref('list'),jobPage=ref(1),recoveryPage=ref(1);
 const confirmation=ref<{recover:boolean;release:OtaRelease;machines:{machine_id:number;client_id:string;label:string}[]}|null>(null);
+/** 功能：检查设备独立恢复能力；参数：设备；返回值：是否支持，旧升级器不猜测支持。 */
+function canRestore(machine:Machine):boolean{return Boolean(state.value?.recovery_capabilities?.some(cap=>cap.machine_id===machine.machine_id&&cap.client_id===machine.client_id));}
+/** 功能：确认后仅提交一次恢复指令；参数：目标设备；返回值：异步完成，未知写入后需刷新核实。 */
+async function restoreCollector(machine:Machine){
+ if(busy.value||uncertain.value||!canRestore(machine))return;
+ try{await ElMessageBox.confirm('恢复 '+machine.label+' 的故障暂停？采集器版本、配对和常驻配置保留，人为禁用保持。旧进程残留或状态不明时拒绝执行。','恢复采集',{type:'warning',confirmButtonText:'确认恢复',cancelButtonText:'取消'});}catch{return;}
+ busy.value=true;error.value='';notice.value='';
+ try{
+  await api.mutate('/api/ota/recovery',{machine_id:machine.machine_id});
+  notice.value='恢复指令已创建，等待独立升级器领取。成功上报后才确认恢复。';
+ }catch(e){uncertain.value=true;error.value=e instanceof Error?e.message:'恢复结果未确认，请刷新核实';}
+ finally{busy.value=false;}
+}
 let generation=0;
 const release=computed(()=>state.value?.releases.find(item=>item.release_seq===releaseSeq.value));
 const machines=computed(()=>(data.snapshot?.machines||[]).filter(machine=>props.machineId===undefined||machine.machine_id===props.machineId));
@@ -30,6 +44,13 @@ function reason(machine:Machine):string{
 function capabilityText(machine:Machine):string{
  const capability=state.value?.capabilities.find(item=>item.machine_id===machine.machine_id&&item.client_id===machine.client_id);
  return capability?`#${capability.seq}`:'未上报';
+}
+/** 功能：显示独立联系上传的故障和退避时间；参数：当前设备；返回值：快照文本，不作为在线依据。 */
+function faultText(machine:Machine):string{
+ const fault=state.value?.collector_faults?.find(item=>item.machine_id===machine.machine_id&&item.client_id===machine.client_id);
+ if(!fault)return '未上报';
+ const names:Record<string,string>={healthy:'采集正常',retry_wait:'低频重试',cleanup_wait:'等待自有会话清理',paused:'故障暂停'};
+ return `${names[fault.state]??fault.state} · ${fault.reason} · 快照 ${date(fault.observed_at)}${fault.state==='retry_wait'||fault.state==='cleanup_wait'?` · 下次 ${date(fault.retry_at)}`:''}`;
 }
 /** 功能：限制表格勾选，服务端仍会复核；参数：设备行；返回值：能否选择。 */
 function selectable(machine:Machine):boolean{return !busy.value&&!confirmation.value&&!uncertain.value&&!reason(machine);}
@@ -134,10 +155,12 @@ onUnmounted(()=>{generation++;});
       <el-table-column label="状态" width="95" show-overflow-tooltip><template #default="{row}">{{online(row,data.now)?'在线':'离线'}}</template></el-table-column>
       <el-table-column label="当前版本" width="120" show-overflow-tooltip><template #default="{row}">{{row.collector_version||'未知'}}</template></el-table-column><el-table-column label="OTA最高接受序号" min-width="180" show-overflow-tooltip><template #default="{row}">{{capabilityText(row)}}</template></el-table-column>
       <el-table-column label="当前升级器版本" min-width="160" show-overflow-tooltip><template #default="{row}">{{state.capabilities.find(cap=>cap.machine_id===row.machine_id&&cap.client_id===row.client_id)?.updater_version||'未上报'}}</template></el-table-column>
+      <el-table-column label="采集故障 / 重试" min-width="250" show-overflow-tooltip><template #default="{row}">{{faultText(row)}}</template></el-table-column>
       <el-table-column label="自更新能力" min-width="210" show-overflow-tooltip><template #default="{row}">{{otaBundleCapability(state.capabilities.find(cap=>cap.machine_id===row.machine_id&&cap.client_id===row.client_id))}}</template></el-table-column>
       <el-table-column label="独立定时领取" width="150" show-overflow-tooltip><template #default="{row}">{{state.capabilities.find(cap=>cap.machine_id===row.machine_id&&cap.client_id===row.client_id)?.independent_poll===1?'已接入':'需安装新支持'}}</template></el-table-column>
       <el-table-column label="领取周期 / 应用状态" min-width="300" show-overflow-tooltip><template #default="{row}">{{pollingText(state.capabilities.find(cap=>cap.machine_id===row.machine_id&&cap.client_id===row.client_id))}}</template></el-table-column>
       <el-table-column v-if="state.polling_policy" label="周期配置" width="120"><template #default="{row}"><el-button link :disabled="busy||uncertain||Boolean(confirmation)" @click="editPolling(row)">配置周期</el-button></template></el-table-column>
+      <el-table-column label="恢复采集" width="140"><template #default="{row}"><el-button link :disabled="busy||uncertain||!canRestore(row)" :title="canRestore(row)?'仅恢复故障暂停，保留版本与配置':'需更新独立升级器支持'" @click="restoreCollector(row)">恢复采集</el-button></template></el-table-column>
       <el-table-column label="选择条件" min-width="220" show-overflow-tooltip><template #default="{row}">{{reason(row)||'可创建任务'}}</template></el-table-column>
      </el-table>
      <el-button type="primary" :disabled="busy||uncertain||!release||!chosen.length" @click="review">确认所选设备与版本（{{chosen.length}} 台）</el-button>
@@ -156,6 +179,15 @@ onUnmounted(()=>{generation++;});
      <el-table-column label="更新时间" min-width="170"><template #default="{row}">{{date(row.updated_at)}}</template></el-table-column>
     </el-table>
     <el-pagination v-model:current-page="jobPage" :total="jobs.length" :page-size="10" layout="total,prev,pager,next" class="pager"/>
+    </el-tab-pane><el-tab-pane label="恢复采集记录" name="recovery">
+    <el-table :data="(state?.recovery_commands??[]).slice((recoveryPage-1)*10,recoveryPage*10)" row-key="command_id" empty-text="尚无恢复指令">
+      <el-table-column label="设备" min-width="150" show-overflow-tooltip><template #default="{row}">{{machineName(row.machine_id)}}</template></el-table-column>
+      <el-table-column prop="command_id" label="指令" min-width="220" show-overflow-tooltip/>
+      <el-table-column label="状态" min-width="160" show-overflow-tooltip><template #default="{row}">{{row.success_reported_at?'已恢复，成功上报':({pending:'等待领取',start_requested:'已请求启动，等待上报',disabled_preserved:'人为禁用保持',not_paused:'当前无故障暂停',failed:'恢复失败'} as Record<string,string>)[row.state]??row.state}}</template></el-table-column>
+      <el-table-column prop="error" label="诊断码" min-width="190" show-overflow-tooltip/>
+      <el-table-column label="更新时间" min-width="170"><template #default="{row}">{{date(row.updated_at)}}</template></el-table-column>
+    </el-table>
+    <el-pagination v-model:current-page="recoveryPage" :total="state?.recovery_commands?.length??0" :page-size="10" layout="total,prev,pager,next" class="pager"/>
     </el-tab-pane></el-tabs>
    </template>
    <p v-else class="muted" role="status">{{busy?'正在读取升级列表…':ui.authorized?'升级列表读取失败，请刷新重试。':'请先完成管理授权。'}}</p>

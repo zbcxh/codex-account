@@ -999,6 +999,15 @@ async function handleOta(req,res,pathname) {
   const body=JSON.parse((await readBody(req,res,16384))||'{}');
   // 异步等待后再次核验当前口令，防止轮换期间旧请求继续创建任务。
   if(!security.verifyAdmin(req.headers['x-quota-bootstrap']))return send(res,403,{error:'bad_bootstrap'});
+  if(pathname==='/api/ota/recovery'){
+    const id=body.machine_id;
+    if(!Number.isSafeInteger(id)||id<1)return send(res,400,{error:'bad_recovery_request'});
+    if(security.canViewDevice&&!security.canViewDevice(id))return send(res,403,{error:'permission_denied'});
+    const machine=Q.machineById.get(id);
+    if(!machine||deviceMerge.isMerged(id))return send(res,404,{error:'unknown_machine'});
+    try{return send(res,200,{ok:true,command:ota.recovery.create(id,machine.client_id)});}
+    catch{return send(res,409,{error:'recovery_not_eligible'});}
+  }
   if(pathname==='/api/ota/polling'){
     const id=body.machine_id??null;
     if(id!==null&&(!Number.isSafeInteger(id)||id<1))return send(res,400,{error:'bad_ota_polling_machine'});
@@ -1137,7 +1146,7 @@ const server = http.createServer(async (req, res) => {
     if(pathname.startsWith('/api/browser-bindings/'))return await handleBrowserBindings(req,res,pathname,{bindings:browserBindings,security,devices:browserDevices,readBody,send,secure:Boolean(req.socket.encrypted||(CFG.trustLoopbackProxy&&req.headers['x-forwarded-proto']==='https'))});
     if (pathname === '/api/mcp') return await handleAccountMcp(req, res, accountMcpToken, lookupAccountDevices, readBody, send);
     // 读取闸门：配对/上报这两个写入接口不受限，否则新机器永远接不上。
-    const isClientWrite = req.method === 'POST' && ['/api/pair', '/api/report', '/api/client/reporting-ack', '/api/client/migration-proof', '/api/client/migration-validate', '/api/client/migration-ack', '/api/client/ota/poll', '/api/client/ota/ack'].includes(pathname);
+    const isClientWrite = req.method === 'POST' && ['/api/pair', '/api/report', '/api/client/reporting-ack', '/api/client/migration-proof', '/api/client/migration-validate', '/api/client/migration-ack', '/api/client/ota/poll', '/api/client/ota/ack', '/api/client/ota/recovery-ack'].includes(pathname);
     if (req.method === 'GET' && /^\/api\/client\/ota\/download\/[a-f0-9-]{36}(?:\/updater)?$/.test(pathname)) return handleOtaDownload(req,res,pathname);
     // 默认构建与版本构建均须开放登录静态资源；业务API继续受旧读取闸门及人员鉴权保护。
     if (READ_GATE && !req.userSessionAuthorized && !isClientWrite && !(req.method === 'GET' && !pathname.startsWith('/api/')) && !isLoopback(remote) && !ipReadAllowed(remote) && !browserBindings.status(browserToken(req.headers.cookie)).online) {
@@ -1152,7 +1161,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && (pathname === '/api/admin/bootstrap' || pathname === '/api/pairing-codes' || pathname === '/api/pairing-codes/list' || /^\/api\/pairing-codes\/\d+\/(revoke|reveal|devices|delete)$/.test(pathname))) {
       return await handleSecurity(req,res,pathname);
     }
-    if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases','/api/ota/polling'].includes(pathname)) return await handleOta(req,res,pathname);
+    if (req.method === 'POST' && ['/api/ota/list','/api/ota/jobs','/api/ota/releases','/api/ota/polling','/api/ota/recovery'].includes(pathname)) return await handleOta(req,res,pathname);
     if (req.method === 'POST' && ['/api/history-cleanup/policy','/api/history-cleanup/save','/api/history-cleanup/preview','/api/history-cleanup/execute'].includes(pathname)) {
       return await handleHistoryCleanup(req,res,pathname);
     }
@@ -1230,8 +1239,12 @@ const server = http.createServer(async (req, res) => {
       if (!machine || deviceMerge.isMerged(machine.machine_id)) return send(res, 401, { error: 'bad_token' });
       // 可选installed携带采集器版本与SHA256，双程序另含bundle_protocol、updater_version、updater_sha256；independent_poll=1且本次bundle_protocol=2才领取双程序任务，独立poll记录updater_reported_at（Unix秒），polling_status确认实际任务周期，响应polling_config下发期望值，不更新额度在线时间；sync_only不领取，旧客户端兼容。
       if (pathname === '/api/client/ota/poll') {
-        try { ota.capability(machine.machine_id,machine.client_id,body.capability);if(body.capability?.independent_poll===1)ota.polling.observe(machine.machine_id,body.polling_status);ota.observeRuntime(machine.machine_id,machine.client_id,body.capability,body.installed);const installed_release=ota.installedRelease(body.capability,body.installed);return send(res,200,{ok:true,polling_config:ota.polling.forClient(machine.machine_id),installed_release,job:body.sync_only===true||installed_release?null:ota.claim(machine.machine_id,machine.client_id,body.capability?.independent_poll===1,body.capability?.bundle_protocol??0)}); }
+        try { ota.capability(machine.machine_id,machine.client_id,body.capability);ota.recovery.observe(machine.machine_id,machine.client_id,body.capability,body.installed);ota.recovery.observeFault(machine.machine_id,machine.client_id,body.capability,body.collector_fault);if(body.capability?.independent_poll===1)ota.polling.observe(machine.machine_id,body.polling_status);ota.observeRuntime(machine.machine_id,machine.client_id,body.capability,body.installed);const installed_release=ota.installedRelease(body.capability,body.installed);return send(res,200,{ok:true,polling_config:ota.polling.forClient(machine.machine_id),installed_release,recovery_command:body.sync_only===true||installed_release?null:ota.recovery.claim(machine.machine_id,machine.client_id,body.capability),job:body.sync_only===true||installed_release?null:ota.claim(machine.machine_id,machine.client_id,body.capability?.independent_poll===1,body.capability?.bundle_protocol??0)}); }
         catch {return send(res,400,{error:'bad_ota_capability'});}
+      }
+      if(pathname==='/api/client/ota/recovery-ack'){
+        try{ota.recovery.ack(machine.machine_id,machine.client_id,body);return send(res,200,{ok:true});}
+        catch{return send(res,409,{error:'bad_recovery_ack'});}
       }
       if (pathname === '/api/client/ota/ack') {
         try {ota.ack(machine.machine_id,machine.client_id,body.job_id,body.state,body.error??null);return send(res,200,{ok:true});}
