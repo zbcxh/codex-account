@@ -35,8 +35,8 @@ public static class ResidentRetry
 
     /// <summary>识别允许自动恢复的登录态和会话错误。参数：当前错误或旧版暂停原因。返回：是否允许低频重试。</summary>
     internal static bool CanRecover(string reason) {
-        // 只迁移已知的可重试原因，资源与清理故障、其他历史暂停原因仍须人工处理。
-        return reason == "account_unavailable" || reason == "rpc_error" || reason == "rpc_timeout" || reason == "rpc_closed";
+        // 只迁移明确的故障暂停；人为暂停及未知原因保留。
+        return reason == "account_unavailable" || reason == "rpc_error" || reason == "rpc_timeout" || reason == "rpc_closed" || reason == "process_tree_cleanup_failed";
     }
 }
 
@@ -77,6 +77,8 @@ public static class ResidentCollector
                 // 兼容旧版因 RPC 故障写入的暂停标记，只有持有生命周期锁的常驻入口可以迁移。
                 if (!resume && !ResidentRetry.CanRecover(QuotaClient.String(QuotaClient.Read(paused, false), "reason")))
                     return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
+                if (!resume && QuotaClient.String(QuotaClient.Read(paused,false),"reason")=="process_tree_cleanup_failed") OtaUpdater.VerifyRecoveryProcesses(root);
+                File.Copy(paused, QuotaClient.Fence(root, Path.Combine(root,"resident.pause-backup-"+Guid.NewGuid().ToString("N")+".json")), false);
                 File.Delete(paused);
             }
             var config = QuotaClient.Read(QuotaClient.Fence(root, Path.Combine(root, "config.json")), false);
@@ -97,6 +99,7 @@ public static class ResidentCollector
                                 // 网络及可靠队列失败不销毁健康官方会话；下一次只按正常周期重试，不进行紧循环。
                                 try { QuotaClient.RunCollected(root, report, timer); }
                                 catch { QuotaClient.Log(root, "resident_report_failed"); }
+                                WriteFault(root,"none",0,"healthy",0);
                                 samples++; if (samples >= maxSamples) return QuotaPrototype.Obj("ok", true, "samples", samples, "exit_code", 0);
                                 int next = wait(new[] { stop, session.Faulted }, checked(timer.Read(root, config).Minutes * 60000));
                                 if (OtaClient.StopRequested(root)) return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
@@ -121,7 +124,15 @@ public static class ResidentCollector
                         QuotaClient.Log(root, cleanupFailure != null ? code + " " + cleanupFailure.LogDetails : rpc == null ? code : code + " " + rpc.LogDetails);
                         if (code == "process_tree_cleanup_failed") {
                             // 仅线程收尾失败且已确认旧进程树退出时，按原退避预算有限重试。
-                            if (cleanupFailure != null && cleanupFailure.ProcessConfirmed && failures < 3) {
+                            if (cleanupFailure != null && (cleanupFailure.ProcessConfirmed || cleanupFailure.RetryCleanup != null)) {
+                                // 未确认退出时只重试原会话清理，禁止创建新树；每轮固定上限三十分钟，停止请求仍可打断。
+                                bool cleaned=cleanupFailure.RetryCleanup == null && cleanupFailure.ProcessConfirmed;
+                                while (!cleaned) {
+                                    WriteFault(root, code, failures, "cleanup_wait", 1800);
+                                    if (wait(new[] { stop }, 1800000) == 0) return QuotaPrototype.Obj("ok",true,"stopped",true,"exit_code",0);
+                                    try {cleanupFailure.RetryCleanup();cleaned=true;} catch {QuotaClient.Log(root,"owned_cleanup_retry_failed");}
+                                }
+                                WriteFault(root, code, failures, "retry_wait", ResidentRetry.DelayMilliseconds(failures)/1000);
                                 if (wait(new[] { stop }, ResidentRetry.DelayMilliseconds(failures)) == 0)
                                     return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
                                 continue;
@@ -131,12 +142,14 @@ public static class ResidentCollector
                             return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
                         }
                         bool protocolError = rpc != null && rpc.IsProtocolError;
-                        bool shouldPause = failures == 3 && (protocolError || !ResidentRetry.CanRecover(code));
+                        bool retryable=ResidentRetry.CanRecover(code)||protocolError||code=="resident_session_failed"||code=="resident_session_faulted"||code=="resource_state_unknown"||code=="memory_exceeded"||code=="ownership_mismatch";
+                        bool shouldPause = failures == 3 && !retryable;
                         if (shouldPause) {
                             // 协议故障单独标记，避免下次启动按旧版通用 RPC 暂停自动恢复。
                             string reason = protocolError ? "rpc_protocol_error" : code;
                             QuotaClient.Atomic(root, paused, new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason", reason, "consecutive_failures", failures)));
                         }
+                        WriteFault(root, protocolError ? "rpc_protocol_error" : code, failures, shouldPause ? "paused" : "retry_wait", ResidentRetry.DelayMilliseconds(failures)/1000);
                         if (wait(new[] { stop }, ResidentRetry.DelayMilliseconds(failures)) == 0) return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
                         if (shouldPause) return QuotaPrototype.Obj("ok", false, "error", "resident_paused", "exit_code", 2);
                     }
@@ -146,5 +159,10 @@ public static class ResidentCollector
             }
             return QuotaPrototype.Obj("ok", true, "stopped", true, "exit_code", 0);
         }
+    }
+    /// <summary>持久化固定故障状态供独立升级器上传，不记录异常正文或刷新额度心跳。参数：根、固定原因、失败计数、状态及退避秒。返回：无。</summary>
+    internal static void WriteFault(string root,string reason,int failures,string state,int seconds) {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(reason,"^[a-z_]{1,64}$"))reason="resident_session_failed";
+        try {QuotaClient.Atomic(root,QuotaClient.Fence(root,Path.Combine(root,"collector.fault.json")),new JavaScriptSerializer().Serialize(QuotaPrototype.Obj("reason",reason,"state",state,"consecutive_failures",failures,"observed_at",OtaCore.Now(),"retry_at",OtaCore.Now()+seconds)));}catch {QuotaClient.Log(root,"fault_status_write_failed");}
     }
 }

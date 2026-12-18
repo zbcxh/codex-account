@@ -29,6 +29,15 @@ public static class ResidentTests
     }
     /// <summary>断言测试事实。参数：条件与错误码。返回：无，失败抛异常。</summary>
     private static void Check(bool value, string code) { if (!value) throw new Exception(code); }
+    /// <summary>验证清理重试只处理同一会话。参数：无。返回：故障替身。</summary>
+    private sealed class RetryOwnedCleanup : IResidentSession {
+        internal static int Attempts;private readonly ManualResetEvent fault=new ManualResetEvent(false);
+        public WaitHandle Faulted {get{return fault;}}
+        /// <summary>模拟切号失败。参数：无。返回：不返回报告。</summary>
+        public Dictionary<string,object> Collect(){throw new InvalidOperationException("ownership_mismatch");}
+        /// <summary>绑定仅针对本会话的清理回调。参数：无。返回：固定异常。</summary>
+        public void Dispose(){throw new ResidentCleanupException(null,"cleanup_stage=fixture",null,false,delegate {Attempts++;if(Attempts<2)throw new InvalidOperationException("process_tree_cleanup_failed");fault.Dispose();});}
+    }
     /// <summary>模拟整树清理状态无法确认。参数：真实合成会话。返回：故障注入包装器。</summary>
     private sealed class UncertainCleanup : IResidentSession {
         private readonly IResidentSession inner;
@@ -162,12 +171,14 @@ public static class ResidentTests
                 }
                 return 0;
             }
-            if (mode == "cleanup-primary" || mode == "cleanup-confirmed" || mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
+            if (mode == "cleanup-retry" || mode == "cleanup-primary" || mode == "cleanup-confirmed" || mode == "loop" || mode == "backoff" || mode == "locked" || mode == "cleanup" || mode == "early-fault" || mode == "recover" || mode == "protocol-rpc") {
                 string root = args[1]; var waits = new List<int>(); int created = 0;
                 Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE", mode == "protocol-rpc" ? mode : "reuse");
                 using (var stop = new ManualResetEvent(false)) {
                     Func<ResidentBudget, IResidentSession> factory = delegate(ResidentBudget budget) {
                         created++; if (mode == "cleanup-primary" || mode == "cleanup-confirmed") return new FailedCollectionCleanup(mode == "cleanup-confirmed");
+                        if(mode=="cleanup-retry"&&created==1)return new RetryOwnedCleanup();
+                        if(mode=="cleanup-retry")Check(RetryOwnedCleanup.Attempts==2,"new_session_before_cleanup");
                         if (mode == "backoff") throw new InvalidOperationException("fixture_init_failure");
                         // 前两轮模拟未登录，随后模拟上游故障，最后恢复正常账号与额度。
                         if (mode == "recover") Environment.SetEnvironmentVariable("RESIDENT_FIXTURE_MODE",
@@ -193,9 +204,10 @@ public static class ResidentTests
                         Check(rpcError.LogDetails.Contains("rpc_method=account/read") && rpcError.LogDetails.Contains("rpc_code=-32603") && !rpcError.LogDetails.Contains("example.invalid"), "cleanup_lost_safe_rpc");
                         Check(created == 1 && Convert.ToInt32(outcome["exit_code"]) == 2, "cleanup_restarted_unknown_tree");
                     }
-                    // 进程树已退出时最多尝试三次，保留退避和最后的暂停证据。
+                    // 已确认进程退出后持续低频重试，第三轮起固定三十分钟，不写永久暂停。
                     if (mode == "cleanup-confirmed")
-                        Check(created == 3 && waits.Count == 2 && waits[0] == 300000 && waits[1] == 900000 && Convert.ToInt32(outcome["exit_code"]) == 2, "cleanup_retry_budget");
+                        Check(created == 9 && waits.Count == 9 && waits[0] == 300000 && waits[1] == 900000 && waits[8] == 1800000 && Convert.ToInt32(outcome["exit_code"]) == 0 && !File.Exists(Path.Combine(root,"resident.paused.json")), "cleanup_retry_budget");
+                    if(mode=="cleanup-retry")Check(created==2&&RetryOwnedCleanup.Attempts==2&&waits[0]==1800000&&waits[1]==1800000&&!File.Exists(Path.Combine(root,"resident.paused.json")),"owned_cleanup_retry_failed");
                     outcome["created"] = created; outcome["waits"] = waits; Console.WriteLine(Json.Serialize(outcome));
                     return 0;
                 }

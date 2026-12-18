@@ -88,11 +88,12 @@ with tempfile.TemporaryDirectory(prefix='quota-resident-fixture-') as directory:
         assert len(reports) == before_recovery + 3 and not pause.exists()
         recovery_log = (root/'logs/report.log').read_text(encoding='utf-8')
         assert 'compiled account_unavailable' in recovery_log and 'rpc_code=-32603' in recovery_log
+        assert run(build/'ResidentTests.exe', 'cleanup-retry', root, env=env)['created'] == 2
+        assert run(build/'ResidentTests.exe', 'cleanup-confirmed', root, env=env)['created'] == 9
         protocol = run(build/'ResidentTests.exe', 'protocol-rpc', root, env=env)
-        assert protocol['exit_code'] == 2 and protocol['created'] == 3
-        assert json.loads(pause.read_text())['reason'] == 'rpc_protocol_error'
-        assert run(build/'ResidentTests.exe', 'loop', root, env=env)['created'] == 0
-        run(build/'ResidentTests.exe', 'loop', root, 'resume', env=env)
+        assert protocol['exit_code'] == 0 and protocol['created'] == 9
+        assert not pause.exists()
+        assert json.loads((root/'collector.fault.json').read_text())['state'] == 'retry_wait'
         retry = run(build/'ResidentTests.exe', 'backoff', root, env=env)
         assert retry['exit_code'] == 2 and retry['created'] == 3
         assert retry['waits'] == [300000, 900000, 1800000]
@@ -101,15 +102,16 @@ with tempfile.TemporaryDirectory(prefix='quota-resident-fixture-') as directory:
         resumed = run(build/'ResidentTests.exe', 'loop', root, 'resume', env=env)
         assert resumed['samples'] == 3 and not (root/'resident.paused.json').exists()
         unstable = run(build/'ResidentTests.exe', 'early-fault', root, env=env)
-        assert unstable['exit_code'] == 2 and unstable['created'] == 3
-        assert unstable['waits'] == [1200000, 300000, 1200000, 900000, 1200000, 1800000]
-        run(build/'ResidentTests.exe', 'loop', root, 'resume', env=env)
+        assert unstable['exit_code'] == 0 and unstable['created'] == 5
+        assert unstable['waits'][:6] == [1200000, 300000, 1200000, 900000, 1200000, 1800000]
+        assert not pause.exists()
         cleanup = run(build/'ResidentTests.exe', 'cleanup', root, env=env)
         assert cleanup['exit_code'] == 2 and cleanup['created'] == 1
         assert cleanup['waits'] == [1200000, 1200000]
         print(json.dumps({'ok': True, 'checks': ['singleton', 'one_initialize_three_reports',
                          'internal_timer_ack', 'identity_token_config_preserved',
-                         'automatic_login_and_rpc_recovery', 'protocol_error_requires_resume',
+                         'automatic_login_and_rpc_recovery', 'protocol_error_low_frequency_retry',
+                         'owned_cleanup_retry_before_new_session',
                          'bounded_backoff_and_persisted_pause', 'explicit_resume',
                          'short_success_does_not_reset_failures', 'uncertain_cleanup_never_restarts']}, indent=2))
     finally:

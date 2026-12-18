@@ -238,10 +238,13 @@ public sealed class ResidentProcess : IDisposable
         finally {
             // 回收后管道可能断开；释放不能因刷新错误跳过作业句柄关闭。
             foreach (var stream in new IDisposable[] { Input, Output, Error }) { try { if (stream != null) stream.Dispose(); } catch { } }
-            if (process != null) { process.Dispose(); process = null; } if (job != null) { job.Dispose(); job = null; }
+            // 树状态未确认时保留原生句柄，下次只重试这个自有作业，不枚举或终止外部会话。
+            if (!queryFailed && rootExited && treeEmpty) {
+                if (process != null) { process.Dispose(); process = null; } if (job != null) { job.Dispose(); job = null; }
+            }
         }
         if (queryFailed || !rootExited || !treeEmpty) throw new ResidentCleanupException(null,
             "cleanup_stage=process root_exited=" + (rootExited ? "1" : "0") + " tree_empty=" + (treeEmpty ? "1" : "0")
-            + " query_failed=" + (queryFailed ? "1" : "0") + " terminate_error=" + terminateError.ToString(System.Globalization.CultureInfo.InvariantCulture), null);
+            + " query_failed=" + (queryFailed ? "1" : "0") + " terminate_error=" + terminateError.ToString(System.Globalization.CultureInfo.InvariantCulture), null, false, delegate { Dispose(); });
     }
 }

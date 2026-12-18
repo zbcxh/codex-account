@@ -98,14 +98,14 @@ public static class OtaClient
         try {
             QuotaClient.PrivateDirectory(root, OtaCore.PathIn(root, "ota"));
             using (var held = new FileStream(OtaCore.PathIn(root, "ota/poll.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) {
-                var capability = Capability(root); if (independent) {capability["independent_poll"] = 1;if(OtaBundleSupport.Enabled(root))capability["bundle_protocol"]=2;}
+                var capability = Capability(root); if (independent) {capability["independent_poll"] = 1;capability["restore_protocol"]=1;if(OtaBundleSupport.Enabled(root))capability["bundle_protocol"]=2;}
                 var state = State(root); string phase = QuotaClient.String(state, "phase"), token = environment.Token(root);
                 if (Terminal(phase)) { var ack = QuotaPrototype.Obj("job_id", state["job_id"], "state", phase); if (state.ContainsKey("error")) ack["error"] = state["error"]; environment.Post(Endpoint(config, "ack"), token, OtaCore.Json.Serialize(ack)); }
                 // 未决任务只恢复同一固定升级器，不能用新任务覆盖断电证据。
                 if ((phase != null && !Terminal(phase)) || PendingCompletion(state) || StopRequested(root)) { taskToStart = QuotaClient.String(state, "updater_task"); return; }
-                var response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", capability, "polling_status", independent ? PollingStatus(root) : null, "installed", InstalledIdentity(root))));
+                var response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", capability, "collector_fault", independent ? FaultStatus(root) : null, "polling_status", independent ? PollingStatus(root) : null, "installed", InstalledIdentity(root))));
                 if (!Object.Equals(QuotaClient.Get(response, "ok"), true)) return;
-                var data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (Object.Equals(QuotaClient.Get(data, "replay"), true)) return; if (AcceptInstalledRelease(root, QuotaClient.Get(data, "installed_release") as Dictionary<string, object>, InstalledIdentity(root))) { capability = Capability(root); if (independent) {capability["independent_poll"] = 1;if(OtaBundleSupport.Enabled(root))capability["bundle_protocol"]=2;} response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", capability, "polling_status", independent ? PollingStatus(root) : null, "installed", InstalledIdentity(root)))); data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (!Object.Equals(QuotaClient.Get(response, "ok"), true) || Object.Equals(QuotaClient.Get(data, "replay"), true)) return; } if (independent && QuotaClient.Get(data,"polling_config") is Dictionary<string,object>) {
+                var data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (Object.Equals(QuotaClient.Get(data, "replay"), true)) return; if (AcceptInstalledRelease(root, QuotaClient.Get(data, "installed_release") as Dictionary<string, object>, InstalledIdentity(root))) { capability = Capability(root); if (independent) {capability["independent_poll"] = 1;capability["restore_protocol"]=1;if(OtaBundleSupport.Enabled(root))capability["bundle_protocol"]=2;} response = environment.Post(Endpoint(config, "poll"), token, OtaCore.Json.Serialize(QuotaPrototype.Obj("capability", capability, "collector_fault", independent ? FaultStatus(root) : null, "polling_status", independent ? PollingStatus(root) : null, "installed", InstalledIdentity(root)))); data = QuotaClient.Get(response, "data") as Dictionary<string, object>; if (!Object.Equals(QuotaClient.Get(response, "ok"), true) || Object.Equals(QuotaClient.Get(data, "replay"), true)) return; } if (independent && QuotaClient.Get(data,"polling_config") is Dictionary<string,object>) {
                     var target = (Dictionary<string,object>)data["polling_config"];
                     string name = (QuotaClient.String(config,"task_name") ?? "CodexQuotaMonitor") + "-OTA";
                     Dictionary<string,object> status;
@@ -115,6 +115,12 @@ public static class OtaClient
                             delegate(string nextXml) { OtaTasks.ReplacePollingTask(name,root,expectedXml,nextXml); });
                     } catch { status = QuotaPrototype.Obj("version",target["version"],"interval_minutes",null,"error","ota_polling_apply_failed"); }
                     environment.Post(Endpoint(config,"poll"),token,OtaCore.Json.Serialize(QuotaPrototype.Obj("capability",capability,"polling_status",status,"sync_only",true)));
+                }
+                var recovery=QuotaClient.Get(data,"recovery_command") as Dictionary<string,object>;
+                if(independent&&recovery!=null) {
+                    var result=OtaUpdater.RestoreCollector(root,recovery,environment,delegate { OtaUpdater.VerifyRecoveryProcesses(root); });
+                    environment.Post(Endpoint(config,"recovery-ack"),token,OtaCore.Json.Serialize(result));
+                    return;
                 }
                 var job = QuotaClient.Get(data, "job") as Dictionary<string, object>; if (job == null) return;
                 bool recover = Object.Equals(QuotaClient.Get(job, "recover"), 1) || Object.Equals(QuotaClient.Get(job, "recover"), 1L);
@@ -144,7 +150,14 @@ public static class OtaClient
             if (!independent && taskToStart != null) { try { environment.Task(taskToStart, root, true, true); } catch { QuotaClient.Log(root, "ota_start_deferred"); } }
         }
     }
-    /// <summary>读取上次真实任务确认，不存在时保持未知。参数：私有根。返回：确认或null。</summary>
+    /// <summary>读取固定故障快照供独立联系上传，不包含日志正文。参数：状态根。返回：白名单字段或null。</summary>
+    private static Dictionary<string,object> FaultStatus(string root) {
+        var data=QuotaClient.Read(OtaCore.PathIn(root,"collector.fault.json"),true);
+        string reason=QuotaClient.String(data,"reason"),state=QuotaClient.String(data,"state");
+        if(reason!="none"&&!ResidentRetry.CanRecover(reason)&&reason!="rpc_protocol_error"&&reason!="resident_session_failed"&&reason!="ownership_mismatch"&&reason!="resource_state_unknown"&&reason!="memory_exceeded")return null;
+        if(state!="healthy"&&state!="retry_wait"&&state!="cleanup_wait"&&state!="paused")return null;
+        return QuotaPrototype.Obj("reason",reason,"state",state,"consecutive_failures",QuotaClient.Get(data,"consecutive_failures"),"observed_at",QuotaClient.Get(data,"observed_at"),"retry_at",QuotaClient.Get(data,"retry_at"));
+    }    /// <summary>读取上次真实任务确认，不存在时保持未知。参数：私有根。返回：确认或null。</summary>
     private static Dictionary<string,object> PollingStatus(string root) {
         var status=QuotaClient.Read(OtaCore.PathIn(root,"ota/polling.json"),true); return status.ContainsKey("version") ? status : null;
     }
@@ -323,27 +336,99 @@ public static class OtaUpdater
         else File.Copy(pause, backup, false);
         File.Delete(pause); state["recovery_result"] = "fault_pause_cleared"; OtaCore.Save(root, state); return true;
     }
-    /// <summary>保守核验同用户采集器及官方app-server无残留，不按名称终止进程。参数：私有根。返回：无，归属不明或仍有进程时拒绝恢复。</summary>
-    private static void VerifyRecoveryProcesses(string root) {
-        string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-        using (var search = new System.Management.ManagementObjectSearcher("SELECT Name,ExecutablePath,CommandLine FROM Win32_Process WHERE Name='codex.exe' OR Name='CodexQuotaCollector.exe'"))
-        using (var rows = search.Get()) {
-            foreach (System.Management.ManagementObject row in rows) using (row) {
-                using (var owner = row.InvokeMethod("GetOwnerSid", null, null)) {
-                    if (Convert.ToUInt32(owner["ReturnValue"]) != 0) throw new InvalidOperationException("ota_recovery_process_unknown");
-                    if (!String.Equals(Convert.ToString(owner["Sid"]), sid, StringComparison.OrdinalIgnoreCase)) continue;
+
+    /// <summary>执行不替换程序的独立恢复指令并幂等记录。参数：私有根、指令、已核验任务边界及进程检查。返回：脱敏执行结果，启动请求不等同于成功上报。</summary>
+    public static Dictionary<string,object> RestoreCollector(string root, Dictionary<string,object> command, IOtaEnvironment environment, Action verifyProcesses) {
+        string id=QuotaClient.String(command,"command_id"); Guid parsed;
+        if(!Guid.TryParseExact(id,"D",out parsed))throw new InvalidOperationException("bad_recovery_command");
+        string journal=OtaCore.PathIn(root,"ota/recovery-"+id+".json");
+        if(File.Exists(journal))return QuotaClient.Read(journal,false);
+        var result=QuotaPrototype.Obj("command_id",id,"state","failed","error","interrupted");
+        bool start=false;string frozenXml=null;
+        using(var upgrade=OtaCore.TryLock(OtaCore.PathIn(root,"ota/upgrade.lock"))) {
+            if(upgrade==null)throw new InvalidOperationException("ota_recovery_busy");
+            using(var held=OtaCore.TryLock(OtaCore.PathIn(root,".collector.lock"))) {
+                if(held==null)throw new InvalidOperationException("ota_recovery_busy");
+                try {
+                    var config=QuotaClient.Read(OtaCore.PathIn(root,"config.json"),false);
+                    if(QuotaClient.String(command,"client_id")!=QuotaClient.String(config,"client_id"))throw new InvalidOperationException("collector_changed");
+                    if(QuotaClient.Integer(QuotaClient.Get(command,"expires_at"),0,253402300799L)<=OtaCore.Now())throw new InvalidOperationException("command_expired");
+                    string digest=QuotaClient.String(command,"sha256");
+                    if(digest==null||digest!=OtaCore.Hash(OtaCore.PathIn(root,"bin/CodexQuotaCollector.exe")))throw new InvalidOperationException("collector_changed");
+                    string name=QuotaClient.String(config,"task_name")??"CodexQuotaMonitor";
+                    string xml=environment.Task(name,root,false,false);frozenXml=xml;
+                    var doc=WindowsQuotaTaskStore.Parse(xml);
+                    var enabled=doc.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']");
+                    string pause=OtaCore.PathIn(root,"resident.paused.json");
+                    if(enabled!=null&&enabled.InnerText=="false") {result["state"]="disabled_preserved";result["error"]=null;}
+                    else if(!File.Exists(pause)) {result["state"]="not_paused";result["error"]=null;}
+                    else {
+                        var data=QuotaClient.Read(pause,false);string reason=QuotaClient.String(data,"reason");
+                        bool fault=ResidentRetry.CanRecover(reason)||reason=="process_tree_cleanup_failed"||reason=="resident_session_failed"||reason=="rpc_protocol_error"||reason=="memory_exceeded"||reason=="resource_state_unknown"||reason=="resident_session_faulted";
+                        if(!fault)throw new InvalidOperationException("pause_unknown");
+                        string hash=OtaCore.Hash(pause);
+                        // 旧暂停没有进程证明时重新检查当前同用户进程，未知或残留一律拒绝，不按名称终止。
+                        verifyProcesses();
+                        if(environment.Task(name,root,false,false)!=xml)throw new InvalidOperationException("task_changed");
+                        if(OtaCore.Hash(pause)!=hash)throw new InvalidOperationException("pause_changed");
+                        if(OtaCore.Hash(OtaCore.PathIn(root,"bin/CodexQuotaCollector.exe"))!=digest)throw new InvalidOperationException("collector_changed");
+                        string backup=OtaCore.PathIn(root,"ota/recovery-pause-"+id+".json");
+                        if(File.Exists(backup))throw new InvalidOperationException("pause_changed");
+                        File.Copy(pause,backup,false);
+                        // 写入中断结果后才清标记；断电重放只回传结果，不重复启动或覆盖新暂停。
+                        QuotaClient.Atomic(root,journal,OtaCore.Json.Serialize(result));
+                        File.Delete(pause);
+                        start=true;result["state"]="start_requested";result["error"]=null;
+                    }
+                } catch(Exception error) {
+                    string code=error.Message;
+                    if(code.StartsWith("ota_recovery_process",StringComparison.Ordinal))code="process_busy";
+                    if(code!="process_busy"&&code!="pause_unknown"&&code!="pause_changed"&&code!="task_changed"&&code!="collector_changed"&&code!="command_expired")code="recovery_check_failed";
+                    result["state"]="failed";result["error"]=code;
                 }
-                string name = Convert.ToString(row["Name"]), path = Convert.ToString(row["ExecutablePath"]), args = Convert.ToString(row["CommandLine"]);
-                if (String.Equals(name, "CodexQuotaCollector.exe", StringComparison.OrdinalIgnoreCase)) {
-                    if (String.IsNullOrEmpty(path) || String.Equals(path, OtaCore.PathIn(root, "bin/CodexQuotaCollector.exe"), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("ota_recovery_collector_busy");
-                } else if (String.IsNullOrEmpty(args) || System.Text.RegularExpressions.Regex.IsMatch(args, @"(?:^|\s)app-server(?:\s|$)")) {
-                    // 旧版没有持久进程树身份；任何同用户不明app-server都须人工核实，不能冒险清标记或强杀。
-                    throw new InvalidOperationException("ota_recovery_process_busy");
-                }
+                QuotaClient.Atomic(root,journal,OtaCore.Json.Serialize(result));
+            }
+            if(start) {
+                try {
+                    var config=QuotaClient.Read(OtaCore.PathIn(root,"config.json"),false);
+                    string name=QuotaClient.String(config,"task_name")??"CodexQuotaMonitor";
+                    if(environment.Task(name,root,false,false)!=frozenXml||File.Exists(OtaCore.PathIn(root,"resident.paused.json")))throw new InvalidOperationException("task_changed");
+                    environment.Task(name,root,false,true);
+                } catch {result["state"]="failed";result["error"]="recovery_check_failed";QuotaClient.Atomic(root,journal,OtaCore.Json.Serialize(result));}
             }
         }
+        return result;
     }
-    /// <summary>幂等清理最终阶段的自有停止标记与旧包。参数：根及日志。返回：无。</summary>
+
+    /// <summary>识别MSIX官方桌面应用直接托管的独立会话。参数：进程路径、父PID及子进程创建时间。返回：是否可证明属于桌面应用，未知返回false。</summary>
+    private static bool IsDesktopSession(string path, uint parentId, string created) {
+        try {
+            string apps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsApps")+Path.DirectorySeparatorChar;
+            if(String.IsNullOrEmpty(path)||!path.StartsWith(apps+"OpenAI.Codex_",StringComparison.OrdinalIgnoreCase))return false;
+            string directory=Path.GetDirectoryName(path);
+            if(!String.Equals(Path.GetFileName(directory),"resources",StringComparison.OrdinalIgnoreCase))return false;
+            string parentPath=Path.Combine(Path.GetDirectoryName(directory),"ChatGPT.exe");
+            using(var parent=Process.GetProcessById((int)parentId)) {
+                // 限定受保护包内的直接桌面父进程，并防止父PID已复用。
+                return String.Equals(parent.MainModule.FileName,parentPath,StringComparison.OrdinalIgnoreCase)
+                    &&parent.StartTime.ToUniversalTime()<=System.Management.ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime();
+            }
+        } catch {return false;}
+    }
+    /// <summary>仅核验当前安装采集器，不扫描或操作其他官方会话。参数：私有根。返回：无；当前采集器仍运行或身份未知时拒绝恢复。</summary>
+    internal static void VerifyRecoveryProcesses(string root) {
+        string expected=OtaCore.PathIn(root,"bin/CodexQuotaCollector.exe");
+        using(var search=new System.Management.ManagementObjectSearcher("SELECT ProcessId,ExecutablePath FROM Win32_Process WHERE Name='CodexQuotaCollector.exe'"))
+        using(var rows=search.Get()) {
+            foreach(System.Management.ManagementObject row in rows) using(row) {
+                if(Convert.ToUInt32(row["ProcessId"])==(uint)Process.GetCurrentProcess().Id)continue;
+                string path=Convert.ToString(row["ExecutablePath"]);
+                // 无法读取路径时不能证明不是当前安装实例；生命周期锁仍由调用方持有。
+                if(String.IsNullOrEmpty(path)||String.Equals(path,expected,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("ota_recovery_collector_busy");
+            }
+        }
+    }    /// <summary>幂等清理最终阶段的自有停止标记与旧包。参数：根及日志。返回：无。</summary>
     private static void Finish(string root, Dictionary<string, object> state)
     {
         // 每次根据本轮真实清理结果重算，避免上一轮共享冲突标记永远阻止后续领取。
