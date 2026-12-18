@@ -1,5 +1,6 @@
 ﻿param([string]$StateDirectory=(Join-Path $env:LOCALAPPDATA 'CodexQuota'),[string]$OutputDirectory=$PSScriptRoot,[string]$IncidentAt)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'Collector-ProcessEvidence.ps1')
 # 权限不足时保留可读取项目；文件存在性不能越过用户权限边界。
 $PSDefaultParameterValues=@{'Test-Path:ErrorAction'='SilentlyContinue'}
 
@@ -49,6 +50,8 @@ try{
     });$report.process_query='ok'
 }catch{$report.findings+='进程读取失败，实际运行版本未核实。'}
 $state=Read-SafeJson (Join-Path $StateDirectory 'ota\state.json')
+$report.schema_version=3
+$report.recovery_process_check=Get-RecoveryProcessEvidence $StateDirectory
 $report.ota=@{state_present=(Test-Path -LiteralPath (Join-Path $StateDirectory 'ota\state.json'));state_readable=($null -ne $state);stop_requested=(Test-Path -LiteralPath (Join-Path $StateDirectory 'ota\stop.request'));paused=(Test-Path -LiteralPath (Join-Path $StateDirectory 'resident.paused.json'));trust_present=(Test-Path -LiteralPath (Join-Path $StateDirectory 'ota.trust.json'))}
 if($state){
     # OTA日志含令牌相关身份、任务XML及签名，只取固定枚举与布尔值，禁止整份导出。
