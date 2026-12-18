@@ -31,3 +31,18 @@ test('无可见专属账号的概览为空，旧账号缺省公共池',()=>{
  assert.equal(overviewScope(accounts,machines,'public').accounts.length,1);
  assert.deepEqual(overviewScope(accounts,machines,'private'),{accounts:[],machines:[]});
 });
+
+/** 功能：验证已过期从常规池排除并保持原归属与设备记录；参数：无；返回值：无。 */
+test('已过期账号集中展示且不计入概览公共专属账号',async()=>{
+ const {matchesAccountPool}=await import('../src/domain.ts');
+ const rows=[{account_id:'a',pool:'public',account_status:'expired'},{account_id:'b',pool:'private',account_status:'expired'},{account_id:'c',pool:'private'},{account_id:'d'}];
+ assert.deepEqual(rows.filter(row=>matchesAccountPool(row,'expired')).map(row=>row.account_id),['a','b']);
+ assert.deepEqual(rows.filter(row=>matchesAccountPool(row,'public')).map(row=>row.account_id),['d']);
+ assert.deepEqual(rows.filter(row=>matchesAccountPool(row,'private')).map(row=>row.account_id),['c']);
+ const machines=[{account_id:'a'},{account_id:'c'}];
+ assert.deepEqual(overviewScope(rows,machines,'all').accounts.map(row=>row.account_id),['c','d']);
+ assert.equal(overviewScope(rows,machines,'all').machines.length,2);
+ assert.equal(rows[0].pool,'public');
+ rows[0].account_status='normal';
+ assert.equal(matchesAccountPool(rows[0],'public'),true);
+});

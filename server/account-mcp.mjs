@@ -27,8 +27,8 @@ const accountTools = [tool,
 ];
 // 列表查询允许组合筛选，保留旧客户端传入 account 的兼容方式。
 for (const item of accountTools.slice(1)) {
-  item.inputSchema = {type:'object',properties:{account:{type:'string',minLength:1,maxLength:128},status:{type:'string',enum:['normal','unknown','restricted']},online_count:{type:'integer',minimum:0},offline_count:{type:'integer',minimum:0}},additionalProperties:false};
-  item.description += ' 支持 status（正常normal、未知unknown、受限restricted）、online_count和offline_count精确数量组合筛选。';
+  item.inputSchema = {type:'object',properties:{account:{type:'string',minLength:1,maxLength:128},status:{type:'string',enum:['normal','unknown','restricted','expired']},online_count:{type:'integer',minimum:0},offline_count:{type:'integer',minimum:0}},additionalProperties:false};
+  item.description += ' 支持 status（正常normal、未知unknown、受限restricted、已过期expired）、online_count和offline_count精确数量组合筛选。';
 }
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 
@@ -83,7 +83,7 @@ export async function handleAccountMcp(req, res, token, lookup, readBody, send) 
       const args = message.params?.arguments;
       const account = typeof args?.account === 'string' ? args.account.trim() : '';
       // 校验工具名和参数，防止通过 MCP 分派到任何管理操作。
-      if (!args || typeof args !== 'object' || Array.isArray(args) || !accountTools.some(item => item.name === message.params?.name) || (message.params.name === tool.name ? (!account || account.length > 128 || Object.keys(args).length !== 1) : Object.keys(args).some(key => !['account','status','online_count','offline_count'].includes(key)) || (args.account !== undefined && (!account || account.length > 128)) || (args.status !== undefined && !['normal','unknown','restricted'].includes(args.status)) || ['online_count','offline_count'].some(key => args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0)))) {
+      if (!args || typeof args !== 'object' || Array.isArray(args) || !accountTools.some(item => item.name === message.params?.name) || (message.params.name === tool.name ? (!account || account.length > 128 || Object.keys(args).length !== 1) : Object.keys(args).some(key => !['account','status','online_count','offline_count'].includes(key)) || (args.account !== undefined && (!account || account.length > 128)) || (args.status !== undefined && !['normal','unknown','restricted','expired'].includes(args.status)) || ['online_count','offline_count'].some(key => args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0)))) {
         return send(res, 200, { ...reply, error: { code: -32602, message: 'Invalid tool or account argument' } });
       }
       const result = lookup(account, message.params.name, args);

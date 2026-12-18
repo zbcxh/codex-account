@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {migrateAccountStatus} from './account-status.mjs';
 import {IpLocations} from './ip-location.mjs';
 import {ResetCards} from './reset-cards.mjs';
 import {ResetCardAlerts} from './reset-card-alerts.mjs';
@@ -160,6 +161,7 @@ const ipLocations = new IpLocations({db});
 // 同步数据库等待必须有界，避免外部读连接占锁时长时间阻塞整个 HTTP 事件循环。
 db.exec('PRAGMA busy_timeout=1000');
 db.exec(fs.readFileSync(path.join(HERE, 'schema.sql'), 'utf8'));
+migrateAccountStatus(db);
 // 老库保留原记录，新增字段初始未知，不能把最近上报时间冒充上线时间。
 for (const [table, column] of [['machine', 'online_since'], ['wecom_delivery', 'device_name'], ['quota_snapshot', 'collector_version'], ['quota_snapshot', 'collector_build'], ['quota_snapshot', 'collector_sha256']]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((field) => field.name === column)) {
@@ -776,7 +778,7 @@ function lookupAccountDevices(query, mode = 'get_codex_account_status', filters 
       const machines = Q.machines.all().filter(machine => !deviceMerge.isMerged(machine.machine_id)).map(machine => describeMachine(machine, serverNow)).filter(machine => machine.account_id === row.account_id);
       return {account_id:row.account_id, windows:(accountHeads.get(row.account_id)??[]).map(window=>({used_percent:window.used_percent,remaining_percent:typeof window.used_percent === 'number' ? Math.max(0,100-window.used_percent) : null})), balance:latest?.balance??null, used_percent:accountHeads.get(row.account_id)?.[0]?.used_percent??null, resets_at:latest ? rollReset(latest.resets_at,latest.window_minutes,serverNow).resets_at : null, online_count:machines.filter(machine=>machine.stale==='green').length, offline_count:machines.filter(machine=>machine.stale!=='green').length, status:statusMap.get(row.account_id)??'unknown', display_name:aliases.get(row.account_id)?.display_name??null};
     }).filter(row => (mode === 'list_unoccupied_codex_accounts' || usableAccounts.has(row.account_id)) && (filters.status === undefined || row.status === filters.status) && (filters.online_count === undefined || row.online_count === filters.online_count) && (filters.offline_count === undefined || row.offline_count === filters.offline_count));
-    const statusRank = {normal: 0, unknown: 1, restricted: 2};
+    const statusRank = {normal: 0, unknown: 1, restricted: 2, expired: 3};
     rows.sort((a,b)=>(statusRank[a.status]??1)-(statusRank[b.status]??1)||a.online_count-b.online_count||String(a.display_name??a.account_id).localeCompare(String(b.display_name??b.account_id)));
     const selected = mode==='list_unoccupied_codex_accounts' ? rows.filter(row=>row.online_count===0) : mode==='recommend_codex_login_account' ? rows.slice(0,10) : rows;
     return {status:'ok',accounts:selected,checked_at:serverNow};
@@ -794,6 +796,7 @@ function lookupAccountDevices(query, mode = 'get_codex_account_status', filters 
 }
 
 /** 功能：管理员读取或更新账号状态；参数：req、res及路径中的账号ID；返回值：状态对象或受控错误响应。 */
+/** 功能：读写管理员手动账号状态；参数：请求响应与含账号ID的路径，正文status为normal/restricted/unknown/expired；返回值：状态JSON，不按订阅时间推断。 */
 async function handleAccountStatus(req, res, pathname) {
   if (!security.hasAdmin() || !security.verifyAdmin(req.headers['x-quota-bootstrap'])) return send(res, 403, { error: 'bad_bootstrap' });
   const accountId = decodeURIComponent(pathname.split('/')[3] ?? '');
@@ -802,17 +805,19 @@ async function handleAccountStatus(req, res, pathname) {
   if (req.method === 'GET') return send(res, 200, { account_id: accountId, status: Q.accountStatuses.all().find((row) => row.account_id === accountId)?.status ?? 'unknown' });
   const body = JSON.parse((await readBody(req, res, 4096)) || '{}');
   if (!security.verifyAdmin(req.headers['x-quota-bootstrap'])) return send(res, 403, { error: 'bad_bootstrap' });
-  if (!['normal', 'restricted', 'unknown'].includes(body.status)) return send(res, 400, { error: 'bad_account_status' });
+  if (!['normal', 'restricted', 'unknown', 'expired'].includes(body.status)) return send(res, 400, { error: 'bad_account_status' });
   Q.setAccountStatus.run(accountId, body.status, nowSec());
   return send(res, 200, { ok: true, account_id: accountId, status: body.status });
 }
 
-// 映射名只用于显示；没有映射时前端回落到截断 UUID。
+/** 功能：补充账号映射与管理员手动状态；参数：额度或设备列表及映射表；返回值：原列表，account_status缺省unknown，不按时间自动更改。 */
 function withDisplayName(list, aliases) {
+  const statuses = new Map(Q.accountStatuses.all().map(row=>[row.account_id,row.status]));
   for (const item of list) {
     const a = item.account_id ? aliases.get(item.account_id) : null;
     item.display_name = a ? a.display_name : null;
     item.owner = a ? a.owner : null;
+    item.account_status = statuses.get(item.account_id) ?? 'unknown';
   }
   return list;
 }

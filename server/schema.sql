@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS account_hidden (
 -- 管理员维护账号状态，推荐排序使用该状态而不是采集器上报推断。
 CREATE TABLE IF NOT EXISTS account_status (
     account_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL CHECK(status IN ('normal','restricted','unknown')) DEFAULT 'unknown',
+    status TEXT NOT NULL CHECK(status IN ('normal','restricted','unknown','expired')) DEFAULT 'unknown',
     updated_at INTEGER NOT NULL
 );
 

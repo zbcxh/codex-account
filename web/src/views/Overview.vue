@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {matchesAccountPool} from '../domain';
 import {fontSize} from '../font-size';
 import {computed,ref,watch,onMounted,onUnmounted} from 'vue';
 import {Refresh,Plus,Minus} from '@element-plus/icons-vue';
@@ -24,7 +25,7 @@ onMounted(()=>document.addEventListener('visibilitychange',visibility));onUnmoun
 const active=computed(()=>scope.value.machines.filter(machine=>online(machine,data.now)));
 const allowedPages=computed(()=>menuPages(auth.menus));
 const summaries=computed(()=>['public','private'].map(key=>{
- const accounts=data.accounts.filter(account=>(account.pool??'public')===key);
+ const accounts=data.accounts.filter(account=>matchesAccountPool(account,key));
  return {key,label:key==='public'?'公共池':'专属池',count:accounts.length,active:accounts.filter(account=>account.in_use).length,warnings:accounts.filter(risk).length};
 }));
 const metrics=computed(()=>[{label:'在线设备',value:active.value.length,unit:`/ ${scope.value.machines.length} 台`},{label:'在用账号',value:scope.value.accounts.filter(account=>account.in_use).length,unit:'个'},{label:'额度预警',value:scope.value.accounts.filter(risk).length,unit:'个'},{label:'设备在线率',value:scope.value.machines.length?Math.round(active.value.length/scope.value.machines.length*100):'—',unit:'%'}]);

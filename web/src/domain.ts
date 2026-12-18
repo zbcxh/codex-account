@@ -60,3 +60,10 @@ export function sortRecentAccountDevices<T extends {last_reported_at?:number|nul
  // 未知时间不伪造为零或当前时间；同一时间保留原顺序。
  return [...devices].sort((a,b)=>{const x=finite(a.last_reported_at),y=finite(b.last_reported_at);return x===null?(y===null?0:1):y===null?-1:y-x;});
 }
+
+/** 功能：按正常账号池或已过期页签筛选；参数：账号手动状态、原池与页签；返回值：是否展示，不改变原池归属。 */
+export function matchesAccountPool(account:{account_status?:string;pool?:string},tab:string):boolean{
+ if(tab==='expired')return account.account_status==='expired';
+ // 已过期集中展示，旧账号没有手动状态时继续沿用原有池归属。
+ return account.account_status!=='expired'&&(tab==='all'||(account.pool??'public')===tab);
+}

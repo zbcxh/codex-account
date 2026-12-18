@@ -5,14 +5,14 @@ export interface Reporting {default_interval_minutes?:number;actual_known?:boole
 /** 功能：账号关联设备；参数：服务端账号快照；返回值：设备显示信息及该账号最后接收报告的秒时间，旧接口可缺省。 */
 export interface Member {machine_id:number;label:string;stale:string;age_sec:number|null;last_reported_at?:number|null}
 /** 功能：定义额度实体及管理员暂估标记；参数：快照；返回值：quota_manual_reset可选含Unix秒reset_at及审计request_id，不代表官方成功采集。 */
-export interface QuotaEntity {quota_manual_reset?:{reset_at:number;request_id:string};account_id:string|null;display_name?:string|null;owner?:string|null;plan_type:string|null;windows:QuotaWindow[];collected_at:number|null;balance:string|null;has_credits:boolean|null;unlimited:boolean|null;hit_limit?:string|null;source?:string|null}
+export interface QuotaEntity {account_status?:'normal'|'restricted'|'unknown'|'expired';quota_manual_reset?:{reset_at:number;request_id:string};account_id:string|null;display_name?:string|null;owner?:string|null;plan_type:string|null;windows:QuotaWindow[];collected_at:number|null;balance:string|null;has_credits:boolean|null;unlimited:boolean|null;hit_limit?:string|null;source?:string|null}
 /** 功能：设备读模型；参数：服务端快照；返回值：设备状态与对应最新报告的采集器元数据，旧接口缺省或未知为空。 */
 export interface Machine extends QuotaEntity {deleted_at?:number|null;owned?:boolean;account_redacted?:boolean;device_profile?:DeviceProfile;machine_id:number;client_id:string;label:string;hostname:string|null;last_ip?:string|null;ip_location?:IpLocation;last_ok_at:number|null;online_since?:number|null;age_sec:number|null;stale:string;online_window_sec:number;has_report:boolean;account_known:boolean;account_hidden?:boolean;cli_version:string|null;collector_version?:string|null;collector_build?:string|null;collector_sha256?:string|null;reporting:Reporting;skew_sec:number|null}
 /** 功能：最近来源IP的归属地；参数：服务端设备快照可选字段；返回值：状态及可空的国家、省、市、运营商，不代表物理位置。 */
 export interface IpLocation {status:'resolved'|'private'|'unknown';country?:string|null;region?:string|null;city?:string|null;isp?:string|null}
 /** 功能：账号额度投影；参数：授权账号快照；返回值：owner_names可选专属人员名称数组，旧服务缺省时保持未知，不从负责人推断。 */
 export interface Account extends QuotaEntity {owner_names?:string[];account_monitor?:Record<string,unknown>;reset_cards?:OfficialResetCards;pool?:'public'|'private';user_ids?:number[];key:string;machines:Member[];active_machine_count:number;in_use:boolean;divergence?:boolean;reset_mismatch?:boolean}
-export interface Alias {pool?:'public'|'private';user_ids?:number[];account_status?:'normal'|'restricted'|'unknown';account_id:string;display_name:string|null;owner:string|null;note:string|null;hidden?:boolean;used_percent?:number|null;active_machine_count?:number;last_reported_at?:number|null;plan_type?:string|null}
+export interface Alias {pool?:'public'|'private';user_ids?:number[];account_status?:'normal'|'restricted'|'unknown'|'expired';account_id:string;display_name:string|null;owner:string|null;note:string|null;hidden?:boolean;used_percent?:number|null;active_machine_count?:number;last_reported_at?:number|null;plan_type?:string|null}
 export interface Snapshot {server_now:number;accounts:Account[];machines:Machine[];aliases:Alias[];reporting_config:{default_interval_minutes:number;version:number}}
 export type CodeKind='single'|'timed'|'permanent';
 /** 功能：描述配对码安全元数据；参数：列表响应；返回值：Unix秒有效期及可选can_reveal，旧记录可缺省且不含秘密。 */

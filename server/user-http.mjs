@@ -49,6 +49,7 @@ export function createUserHttp({accountMonitor,resetCards,quotaReset,sendQuotaRe
   requireMenu(user,value.path);
   const permission=routePermission(value.path,value.req.method);
   if(permission&&!access.has(user,permission))throw denied('permission_denied');
+  if(value.path.startsWith('/api/account-status/')&&value.req.method!=='GET'&&!user.is_admin)throw denied('system_administrator_required');
   // 明确账号ID的读写均先检查范围，猜测其他账号时返回与不存在相同的结果。
   const match=/^\/api\/(?:account|account-status)\/([^/]+)/.exec(value.path);
   if(match&&!access.canViewAccount(user,decodeURIComponent(match[1])))throw denied('not_found',404);
