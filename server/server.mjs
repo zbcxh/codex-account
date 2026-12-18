@@ -1,6 +1,7 @@
 import http from 'node:http';
 import {IpLocations} from './ip-location.mjs';
 import {ResetCards} from './reset-cards.mjs';
+import {ResetCardAlerts} from './reset-card-alerts.mjs';
 import {AccountMonitor} from './account-monitor.mjs';
 import {requestSource} from './proxy-source.mjs';
 import {BrowserBindings,browserToken,handleBrowserBindings} from './browser-bindings.mjs';
@@ -231,6 +232,7 @@ const userAccess = new UserAccess(db);
 const wecomRouting = new WecomRouting(db,{access:userAccess,keyPath:CFG.db+'.wecom-key',sendGroup:sendWecomAlert});
 const deviceCountAlerts = new DeviceCountAlerts(db);
 const resetCards = new ResetCards(db);
+const resetCardAlerts = new ResetCardAlerts(db);
 const quotaReset = new AccountQuotaReset(db);
 const accountMonitor = new AccountMonitor(db);
 const userHttp = createUserHttp({accountMonitor,resetCards,quotaReset,sendQuotaReset:content=>sendWecomAlert(content,'manual_quota_reset'),access:userAccess,legacySecurity,readBody,send,lookup:lookupAccountDevices,
@@ -1322,6 +1324,17 @@ function notifyQuotaResets() {
 }
 
 setInterval(notifyQuotaResets, 15000).unref();
+
+/** 功能：通过已配置的群机器人推送官方重置卡到期提醒；参数：无；返回值：本轮完成的 Promise。 */
+async function notifyResetCardExpiry() {
+  if (!wecomWebhook) return;
+  try {
+    await resetCardAlerts.check((content, days) => sendWecomAlert(content, 'reset_card_expiry_' + days + 'd'));
+  } catch {
+    console.warn('企微重置卡到期提醒检查失败。');
+  }
+}
+setInterval(notifyResetCardExpiry, 60000).unref();
 
 /** 功能：按面板在线口径检查群机器人设备阈值提醒；参数：无；返回值：检查及投递完成的Promise。 */
 async function notifyAdminDeviceCounts() {
